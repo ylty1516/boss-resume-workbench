@@ -1,5 +1,10 @@
 """Shared constants for BOSS resume screening."""
 
+# ========== 应用版本（与 Windows 2.27 线脱离） ==========
+APP_VERSION = "2.28.0-macos-crossplatform"
+APP_LINE = "macos-crossplatform"
+APP_LINE_BASELINE = "2.27-backend"
+
 # ========== 评分模型参数 ==========
 SCORE_BASE = 25                    # 基础分
 SCORE_SKILL_MAX = 50               # 技能匹配上限

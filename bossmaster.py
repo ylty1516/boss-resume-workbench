@@ -147,7 +147,12 @@ logger = logging.getLogger(__name__)
 
 def _read_app_version() -> str:
     """Read app version (GUI module removed in backend-only build)."""
-    return "2.27-backend"
+    try:
+        from constants import APP_VERSION
+
+        return str(APP_VERSION)
+    except Exception:
+        return "2.28.0-macos-crossplatform"
 
 
 class StopRequested(Exception):

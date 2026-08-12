@@ -16,9 +16,11 @@ from browser_runtime import (
     BrowserRuntimeError,
     browser_has_recommend_page,
     connect_project_browser,
+    describe_browser_readiness,
     ensure_project_browser,
     get_debug_port,
     inspect_project_browser,
+    wait_for_recommend_page,
 )
 from paths import (
     CANDIDATES_PATH,
@@ -98,7 +100,15 @@ def _header(headers: dict[str, str], name: str) -> str:
 def _public_browser(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         key: payload[key]
-        for key in ("status", "message", "pid", "port")
+        for key in (
+            "status",
+            "message",
+            "pid",
+            "port",
+            "recommend_ready",
+            "platform",
+            "profile_dir",
+        )
         if key in payload
     }
 
@@ -250,8 +260,18 @@ class WorkbenchApplication:
         path = parsed.path.rstrip("/") or "/"
         if method == "GET":
             if path == "/api/bootstrap":
+                try:
+                    from constants import APP_LINE, APP_VERSION
+
+                    app_version = str(APP_VERSION)
+                    app_line = str(APP_LINE)
+                except Exception:
+                    app_version = "2.28.0-macos-crossplatform"
+                    app_line = "macos-crossplatform"
                 return _json_response(200, {
                     "features": dict(FEATURES),
+                    "app_version": app_version,
+                    "app_line": app_line,
                     "csrf_token": self.csrf_token,
                     "task": self.manager.snapshot(),
                     "browser": _public_browser(self.browser_status_provider()),
@@ -434,15 +454,27 @@ class WorkbenchApplication:
 
 
 def _browser_status() -> dict[str, Any]:
-    instance = inspect_project_browser()
-    if instance is None:
-        return {"status": "stopped", "port": get_debug_port(), "message": "专用浏览器未运行"}
-    return {"status": "running", "pid": instance.pid, "port": instance.port, "message": "专用浏览器已运行"}
+    try:
+        return describe_browser_readiness()
+    except BrowserRuntimeError as exc:
+        return {
+            "status": "error",
+            "port": get_debug_port(),
+            "recommend_ready": False,
+            "message": str(exc),
+        }
 
 
 def _browser_start() -> dict[str, Any]:
     instance = ensure_project_browser()
-    return {"status": "running", "pid": instance.pid, "port": instance.port, "message": "专用浏览器已运行"}
+    # Give the default recommend URL a short chance to finish loading.
+    ready = wait_for_recommend_page(port=instance.port, timeout=8.0)
+    status = describe_browser_readiness(instance)
+    if not ready and not status.get("recommend_ready"):
+        status["message"] = (
+            "专用浏览器已启动。请确认已登录 BOSS，并停留在推荐牛人页后再开始筛选"
+        )
+    return status
 
 
 def _make_handler(app: WorkbenchApplication, static_root: Path):

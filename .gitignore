@@ -121,16 +121,3 @@ wechat/
 # UI 验证临时产物（会话截图/日志，勿提交）
 _ui*.png
 _app_*.log
-
-# export hygiene
-nul
-_liuge.json
-_task_current.json
-api_config.local.json
-candidates_all.json
-candidates_all.xlsx
-contact_queue.json*
-chat_message_log.json*
-workbench_task.json*
-job_config.json
-api_config.json

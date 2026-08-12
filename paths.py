@@ -18,29 +18,37 @@ def get_windows_app_root() -> Path:
     return root / APP_DIR_NAME
 
 
+def get_macos_app_root() -> Path:
+    """Return the per-user writable root used by the macOS build."""
+    return Path.home() / "Library" / "Application Support" / APP_DIR_NAME
+
+
 def get_base_dir() -> Path:
     """
     获取程序基础目录（处理 PyInstaller 打包后的路径）。
 
     - 源码运行：返回脚本所在目录
     - Windows EXE：返回 %LOCALAPPDATA%/BossResumeFilter/Data
-    - macOS .app：返回 .app 的父目录（因为 sys.executable 指向 .app/Contents/MacOS/）
+    - macOS frozen：返回 ~/Library/Application Support/BossResumeFilter/Data
+    - 旧 macOS .app 旁路：若 .app 父目录可写则沿用，否则落到用户目录
     """
     if getattr(sys, 'frozen', False):
         if sys.platform == 'win32':
             base = get_windows_app_root() / "Data"
             base.mkdir(parents=True, exist_ok=True)
             return base
-        exe_dir = Path(sys.executable).parent.resolve()
-        if sys.platform == 'darwin' and exe_dir.name == 'MacOS':
-            base = exe_dir.parent.parent.parent
-            # 防御性检查：确保目录存在且可写
-            if base.exists() and os.access(str(base), os.W_OK):
+        if sys.platform == 'darwin':
+            # Prefer a stable per-user data dir so login/profile/config survive
+            # app relocation and permission restrictions.
+            base = get_macos_app_root() / "Data"
+            try:
+                base.mkdir(parents=True, exist_ok=True)
                 return base
-            # fallback: 使用用户目录
-            fallback = Path.home() / ".boss-resume-filter"
-            fallback.mkdir(parents=True, exist_ok=True)
-            return fallback
+            except OSError:
+                fallback = Path.home() / ".boss-resume-filter"
+                fallback.mkdir(parents=True, exist_ok=True)
+                return fallback
+        exe_dir = Path(sys.executable).parent.resolve()
         return exe_dir
     return Path(__file__).parent.resolve()
 

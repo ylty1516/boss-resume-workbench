@@ -53,7 +53,7 @@ def test_get_base_dir_windows_frozen_uses_local_app_data():
 
 
 def test_get_base_dir_macos_app_path_does_not_crash():
-    """macOS .app frozen 分支应能正常计算基础目录。"""
+    """macOS frozen 分支应落到用户 Application Support 数据目录。"""
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
         app_dir = root / "BOSS_ResumeFilter.app"
@@ -61,13 +61,17 @@ def test_get_base_dir_macos_app_path_does_not_crash():
         macos_dir.mkdir(parents=True)
         exe_path = macos_dir / "BOSS_ResumeFilter"
         exe_path.write_text("", encoding="utf-8")
+        support_home = root / "Users" / "demo"
 
         with patch.object(sys, 'frozen', True, create=True), \
                 patch.object(sys, 'platform', 'darwin'), \
-                patch.object(sys, 'executable', str(exe_path)):
+                patch.object(sys, 'executable', str(exe_path)), \
+                patch.object(paths.Path, 'home', return_value=support_home):
             result = paths.get_base_dir()
 
-        assert result.resolve() == root.resolve()
+        expected = support_home / "Library" / "Application Support" / "BossResumeFilter" / "Data"
+        assert result.resolve() == expected.resolve()
+        assert result.is_dir()
 
 
 def test_ensure_config_files_noop_in_source():

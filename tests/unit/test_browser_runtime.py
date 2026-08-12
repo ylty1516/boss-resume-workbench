@@ -23,6 +23,18 @@ def test_windows_profile_is_under_local_app_data():
     assert profile.parts[-2:] == ("BossResumeFilter", "BrowserProfile")
 
 
+def test_macos_profile_is_under_application_support():
+    with patch.object(browser_runtime.sys, "platform", "darwin"), \
+            patch.object(browser_runtime.Path, "home", return_value=Path("/Users/demo")):
+        profile = browser_runtime.get_browser_profile_dir()
+    assert profile.parts[-4:] == (
+        "Library",
+        "Application Support",
+        "BossResumeFilter",
+        "BrowserProfile",
+    )
+
+
 def test_inspect_project_browser_returns_none_when_port_is_free():
     with patch.object(browser_runtime, "_listener_pids", return_value=set()):
         assert browser_runtime.inspect_project_browser(Path("/tmp/profile"), 19222) is None
@@ -99,6 +111,33 @@ def test_linux_launch_uses_no_sandbox_for_bundled_browser():
 
     assert result == instance
     assert "--no-sandbox" in launch.call_args.args[0]
+
+
+def test_macos_find_browser_prefers_chrome_app_bundle():
+    chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+
+    def fake_is_file(self):
+        return str(self) == str(chrome)
+
+    with patch.object(browser_runtime.sys, "platform", "darwin"), \
+            patch.object(browser_runtime.Path, "is_file", fake_is_file), \
+            patch.dict(browser_runtime.os.environ, {}, clear=False):
+        browser_runtime.os.environ.pop("BOSS_RESUME_FILTER_BROWSER_PATH", None)
+        found = browser_runtime.find_browser_executable()
+    assert found == chrome.resolve()
+
+
+def test_listener_pids_falls_back_to_cmdline_when_net_connections_empty():
+    with patch.object(browser_runtime, "_listener_pids_from_connections", return_value=set()), \
+            patch.object(browser_runtime, "_listener_pids_from_cmdline", return_value={88}) as cmdline:
+        assert browser_runtime._listener_pids(9222) == {88}
+        cmdline.assert_called_once_with(9222)
+
+
+def test_wait_for_recommend_page_times_out_false():
+    with patch.object(browser_runtime, "browser_has_recommend_page", return_value=False), \
+            patch.object(browser_runtime.time, "sleep", return_value=None):
+        assert browser_runtime.wait_for_recommend_page(timeout=0.2, poll_interval=0.05) is False
 
 
 def test_validate_project_browser_page_accepts_verified_address():
