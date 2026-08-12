@@ -179,6 +179,7 @@ def get_quota_snapshot(
             rule.get("greeting_message") or DEFAULT_GREETING_MESSAGE
         ).strip()
         or DEFAULT_GREETING_MESSAGE,
+        "greeting_message_2": str(rule.get("greeting_message_2") or "").strip(),
     }
 
 
@@ -491,19 +492,61 @@ def build_greeting_sender(
     *,
     stop_event: Any | None = None,
     dispatcher: Callable[..., tuple[bool | None, str, str]] | None = None,
+    followup_sender: Callable[..., tuple[bool | None, str]] | None = None,
 ) -> Callable[[dict[str, Any], str], tuple[bool | None, str]]:
-    """Build a sender that injects custom greet text then dispatches one greeting."""
+    """Build a sender for first greet + optional second chat message."""
 
     def _default_dispatcher(active_page, candidate, **kwargs):
         from bossmaster import _dispatch_greeting
 
         return _dispatch_greeting(active_page, candidate, **kwargs)
 
+    def _default_followup(active_page, candidate, message: str) -> tuple[bool | None, str]:
+        """Send the second message in an already-open chat session."""
+        from bossmaster import load_selectors
+        from chat_message_sender import ChatPageError, send_current_chat_message
+
+        expected_name = str(candidate.get("name") or "").strip()
+        if not expected_name:
+            return False, "缺少候选人姓名，无法发送第 2 条消息"
+        selector_config = load_selectors()
+        selectors = dict(selector_config.get("chat_message") or {})
+        captcha_config = selector_config.get("captcha_detection") or {}
+        selectors["risk_css_selectors"] = list(captcha_config.get("css_selectors") or [])
+        selectors["risk_keywords"] = list(captcha_config.get("keywords") or [])
+        try:
+            result = send_current_chat_message(
+                active_page,
+                expected_name,
+                message,
+                selectors,
+                poll_attempts=8,
+                poll_interval=0.5,
+            )
+        except ChatPageError as exc:
+            return False, f"第 2 条发送前检查失败：{exc}"
+        status = str(getattr(result, "status", "") or "")
+        verification = str(getattr(result, "verification", "") or "")
+        error = str(getattr(result, "error", "") or "")
+        if status == "sent":
+            return True, verification or "第 2 条发送成功"
+        if status == "pending_verification":
+            return None, error or verification or "第 2 条发送结果待核实"
+        return False, error or verification or "第 2 条发送失败"
+
     active_dispatcher = dispatcher or _default_dispatcher
+    active_followup = followup_sender or _default_followup
+    state = {"first_done_for": ""}
 
     def sender(candidate: dict[str, Any], message: str) -> tuple[bool | None, str]:
         if page is None:
             return False, "专用浏览器未连接"
+        geek_id = str(candidate.get("geek_id") or "").strip()
+        # First message for this person: open contact / first greet.
+        # Subsequent message for same person: chat follow-up text.
+        if state["first_done_for"] and state["first_done_for"] == geek_id:
+            return active_followup(page, candidate, message)
+
         working = dict(candidate)
         context = prepare_greet_context(working, message)
         chat_start = (context or {}).get("chat_start") or {}
@@ -515,6 +558,8 @@ def build_greeting_sender(
             stop_event=stop_event,
             method_prefix="workbench",
         )
+        if success is True and geek_id:
+            state["first_done_for"] = geek_id
         return success, detail
 
     return sender
@@ -551,6 +596,11 @@ def dry_run_greet(
             "items": [],
             "quota": quota,
             "greeting_message": quota.get("greeting_message") or DEFAULT_GREETING_MESSAGE,
+            "greeting_message_2": quota.get("greeting_message_2") or "",
+            "greeting_messages": [
+                quota.get("greeting_message") or DEFAULT_GREETING_MESSAGE,
+                *( [quota.get("greeting_message_2")] if quota.get("greeting_message_2") else [] ),
+            ],
             "confirmation_phrase": "",
         }
     if single_mode and effective <= 0:
@@ -561,6 +611,11 @@ def dry_run_greet(
             "items": [],
             "quota": quota,
             "greeting_message": quota.get("greeting_message") or DEFAULT_GREETING_MESSAGE,
+            "greeting_message_2": quota.get("greeting_message_2") or "",
+            "greeting_messages": [
+                quota.get("greeting_message") or DEFAULT_GREETING_MESSAGE,
+                *( [quota.get("greeting_message_2")] if quota.get("greeting_message_2") else [] ),
+            ],
             "confirmation_phrase": "",
         }
     # For single-person dry-run when BOSS remaining is unknown, reuse the local
@@ -578,13 +633,18 @@ def dry_run_greet(
         now=now,
     )
     count = len(items)
+    message_1 = str(quota.get("greeting_message") or DEFAULT_GREETING_MESSAGE).strip() or DEFAULT_GREETING_MESSAGE
+    message_2 = str(quota.get("greeting_message_2") or "").strip()
+    messages = [message_1] + ([message_2] if message_2 else [])
     return {
         "ok": count > 0,
         "error": "" if count > 0 else "没有可发送的达标候选人",
         "count": count,
         "items": items,
         "quota": quota,
-        "greeting_message": quota.get("greeting_message") or DEFAULT_GREETING_MESSAGE,
+        "greeting_message": message_1,
+        "greeting_message_2": message_2,
+        "greeting_messages": messages,
         "confirmation_phrase": f"确认发送{count}人" if count else "",
     }
 
@@ -646,7 +706,13 @@ def run_workbench_greet(
             "plan": plan,
         }
 
-    message = str(plan.get("greeting_message") or DEFAULT_GREETING_MESSAGE)
+    messages = [
+        str(item).strip()
+        for item in (plan.get("greeting_messages") or [])
+        if str(item).strip()
+    ]
+    if not messages:
+        messages = [str(plan.get("greeting_message") or DEFAULT_GREETING_MESSAGE).strip() or DEFAULT_GREETING_MESSAGE]
     sent = 0
     failed = 0
     pending = 0
@@ -676,46 +742,72 @@ def run_workbench_greet(
                 int((index - 1) * 100 / max(1, total)),
                 f"准备发送 {candidate.get('name') or candidate.get('geek_id')}",
             )
-        success, detail = sender(candidate, message)
-        if success is True:
+
+        person_ok = True
+        sent_messages: list[str] = []
+        for msg_index, message in enumerate(messages, start=1):
+            if progress_callback is not None:
+                progress_callback(
+                    int((index - 1) * 100 / max(1, total)),
+                    f"发送 {candidate.get('name') or candidate.get('geek_id')} 第{msg_index}/{len(messages)}条",
+                )
+            success, detail = sender(candidate, message)
+            if success is True:
+                sent_messages.append(message)
+                candidate["last_greeting_message"] = message
+                candidate["last_greeting_messages"] = list(sent_messages)
+                continue
+            if success is None:
+                mark_candidate_greeting_pending(
+                    candidate,
+                    str(detail or f"第{msg_index}条发送结果待核实"),
+                )
+                pending += 1
+                person_ok = False
+                if progress_callback is not None:
+                    progress_callback(
+                        int(index * 100 / max(1, total)),
+                        f"发送结果待核实：{candidate.get('name') or candidate.get('geek_id')}（第{msg_index}条）",
+                    )
+                return {
+                    "ok": False,
+                    "error": str(detail or f"第{msg_index}条发送结果待核实"),
+                    "sent": sent,
+                    "failed": failed,
+                    "pending": pending,
+                    "stopped_reason": "pending_verification",
+                    "plan": plan,
+                }
+            # explicit failure
+            person_ok = False
+            failed += 1
+            if "上限" in str(detail or "") or "次数" in str(detail or ""):
+                return {
+                    "ok": False,
+                    "error": str(detail or "沟通次数已达上限"),
+                    "sent": sent,
+                    "failed": failed,
+                    "pending": pending,
+                    "stopped_reason": "quota_exhausted",
+                    "plan": plan,
+                }
+            if progress_callback is not None:
+                progress_callback(
+                    int(index * 100 / max(1, total)),
+                    f"发送失败：{candidate.get('name') or candidate.get('geek_id')}（第{msg_index}条）",
+                )
+            break
+
+        if person_ok and sent_messages:
             mark_candidate_greeted(candidate, method="workbench_custom_greet")
-            # ensure custom text hash fields are retained for future anti-dup
-            candidate["last_greeting_message"] = message
+            candidate["last_greeting_message"] = sent_messages[-1]
+            candidate["last_greeting_messages"] = list(sent_messages)
             sent += 1
             if progress_callback is not None:
                 progress_callback(
                     int(index * 100 / max(1, total)),
-                    f"已发送 {candidate.get('name') or candidate.get('geek_id')}",
+                    f"已发送 {candidate.get('name') or candidate.get('geek_id')}（{len(sent_messages)}条）",
                 )
-            continue
-        if success is None:
-            mark_candidate_greeting_pending(candidate, str(detail or "结果待核实"))
-            pending += 1
-            if progress_callback is not None:
-                progress_callback(
-                    int(index * 100 / max(1, total)),
-                    f"发送结果待核实：{candidate.get('name') or candidate.get('geek_id')}",
-                )
-            return {
-                "ok": False,
-                "error": str(detail or "发送结果待核实"),
-                "sent": sent,
-                "failed": failed,
-                "pending": pending,
-                "stopped_reason": "pending_verification",
-                "plan": plan,
-            }
-        failed += 1
-        if "上限" in str(detail or "") or "次数" in str(detail or ""):
-            return {
-                "ok": False,
-                "error": str(detail or "沟通次数已达上限"),
-                "sent": sent,
-                "failed": failed,
-                "pending": pending,
-                "stopped_reason": "quota_exhausted",
-                "plan": plan,
-            }
 
     ok = failed == 0 and pending == 0 and sent == total and total > 0
     if progress_callback is not None:

@@ -151,8 +151,11 @@
             <div class="field"><label>AI 二次复核标准</label>
               <textarea class="input" id="j-ai-prompt" rows="4" placeholder="例：优先保留有教师资格证、苏州可稳定到岗、有真实带班经验的人"></textarea>
             </div>
-            <div class="field"><label>首次招呼正文</label>
-              <textarea class="input" id="j-greeting" rows="4"></textarea>
+            <div class="field"><label>第 1 条招呼正文</label>
+              <textarea class="input" id="j-greeting" rows="4" placeholder="首次打招呼正文（必填）"></textarea>
+            </div>
+            <div class="field"><label>第 2 条招呼正文（可选）</label>
+              <textarea class="input" id="j-greeting-2" rows="4" placeholder="留空则只发第 1 条；填写后将在第 1 条成功后再发第 2 条"></textarea>
             </div>
             <div class="row wrap">
               <button class="btn btn-secondary btn-sm" id="btn-job-save-draft">保存草稿</button>

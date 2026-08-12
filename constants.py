@@ -62,6 +62,7 @@ DEFAULT_GREETING_MESSAGE = (
     "您好，我是园区书味苑培训的，目前在招聘教师，看你的简历蛮符合的，"
     "方便发份详细的简历过来吗？"
 )
+DEFAULT_GREETING_MESSAGE_2 = ""  # 可选第二条招呼语，空表示不发送
 GREET_DELAY_CENTER = 5.5           # 自动打招呼单人间隔中心值（秒）
 GREET_DELAY_SPREAD = 3.0           # 自动打招呼单人间隔随机抖动范围（秒）
 GREET_BATCH_SIZE = 10              # 自动打招呼批次大小

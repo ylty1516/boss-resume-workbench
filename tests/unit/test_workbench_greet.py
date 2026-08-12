@@ -267,6 +267,104 @@ def test_parse_boss_remaining_text():
     assert wg.parse_boss_remaining_text("普通页面文案") is None
 
 
+def test_dry_run_includes_two_editable_messages():
+    candidates = [_candidate(geek_id="a", match_score=90, name="甲")]
+    jobs = _jobs()
+    jobs["job_requirements"]["小学英语老师"]["greeting_message"] = "第一条招呼"
+    jobs["job_requirements"]["小学英语老师"]["greeting_message_2"] = "第二条补充"
+    plan = wg.dry_run_greet(
+        "小学英语老师",
+        candidates=candidates,
+        job_config=jobs,
+        boss_remaining=5,
+        limit=1,
+    )
+    assert plan["ok"] is True
+    assert plan["greeting_message"] == "第一条招呼"
+    assert plan["greeting_message_2"] == "第二条补充"
+    assert plan["greeting_messages"] == ["第一条招呼", "第二条补充"]
+
+
+def test_run_workbench_greet_sends_two_messages_in_order():
+    candidates = [_candidate(geek_id="a", match_score=90, name="甲")]
+    jobs = _jobs()
+    jobs["job_requirements"]["小学英语老师"]["greeting_message"] = "第一条招呼"
+    jobs["job_requirements"]["小学英语老师"]["greeting_message_2"] = "第二条补充"
+    sent = []
+
+    def sender(candidate, message):
+        sent.append((candidate["geek_id"], message))
+        return True, "成功"
+
+    result = wg.run_workbench_greet(
+        "小学英语老师",
+        candidates=candidates,
+        job_config=jobs,
+        boss_remaining=5,
+        confirm_phrase="确认发送1人",
+        sender=sender,
+        limit=1,
+    )
+    assert result["ok"] is True
+    assert sent == [("a", "第一条招呼"), ("a", "第二条补充")]
+    assert candidates[0].get("greet_sent") is True
+    assert candidates[0].get("last_greeting_messages") == ["第一条招呼", "第二条补充"]
+
+
+def test_build_greeting_sender_routes_second_message_to_followup():
+    calls = []
+
+    def dispatcher(page, candidate, **kwargs):
+        calls.append(("first", candidate.get("geek_id"), (candidate.get("greet_context") or {}).get("chat_start", {}).get("greet")))
+        return True, "首条成功", "workbench_context"
+
+    def followup(page, candidate, message):
+        calls.append(("second", candidate.get("geek_id"), message))
+        return True, "二条成功"
+
+    sender = wg.build_greeting_sender(
+        page=object(),
+        dispatcher=dispatcher,
+        followup_sender=followup,
+    )
+    candidate = _candidate(
+        geek_id="a",
+        greet_context={"chat_start": {"jid": "j", "lid": "l", "securityId": "s", "greet": "旧"}},
+    )
+    ok1, _ = sender(candidate, "第一条招呼")
+    ok2, _ = sender(candidate, "第二条补充")
+    assert ok1 is True and ok2 is True
+    assert calls == [("first", "a", "第一条招呼"), ("second", "a", "第二条补充")]
+
+
+def test_run_workbench_greet_stops_if_second_message_uncertain():
+    candidates = [_candidate(geek_id="a", match_score=90, name="甲")]
+    jobs = _jobs()
+    jobs["job_requirements"]["小学英语老师"]["greeting_message"] = "第一条招呼"
+    jobs["job_requirements"]["小学英语老师"]["greeting_message_2"] = "第二条补充"
+    sent = []
+
+    def sender(candidate, message):
+        sent.append(message)
+        if message == "第二条补充":
+            return None, "第2条待核实"
+        return True, "成功"
+
+    result = wg.run_workbench_greet(
+        "小学英语老师",
+        candidates=candidates,
+        job_config=jobs,
+        boss_remaining=5,
+        confirm_phrase="确认发送1人",
+        sender=sender,
+        limit=1,
+    )
+    assert result["ok"] is False
+    assert result["stopped_reason"] == "pending_verification"
+    assert sent == ["第一条招呼", "第二条补充"]
+    assert candidates[0].get("greet_confirmation_pending") is True
+
+
 def test_prepare_greet_context_injects_custom_message():
     candidate = _candidate(
         greet_context={

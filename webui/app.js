@@ -1,5 +1,6 @@
 const DEFAULT_GREETING =
   '您好，我是园区书味苑培训的，目前在招聘教师，看你的简历蛮符合的，方便发份详细的简历过来吗？';
+const DEFAULT_GREETING_2 = '';
 
 const state = {
   csrfToken: '',
@@ -19,6 +20,7 @@ const state = {
     issues: [],
     global_quota_limit: 60,
     default_greeting_message: DEFAULT_GREETING,
+    default_greeting_message_2: DEFAULT_GREETING_2,
     has_active: false,
   },
   currentJob: '',
@@ -126,6 +128,7 @@ function blankJob() {
     tech_conditions: [],
     ai_selection_prompt: '',
     greeting_message: state.jobConfig.default_greeting_message || DEFAULT_GREETING,
+    greeting_message_2: state.jobConfig.default_greeting_message_2 || DEFAULT_GREETING_2,
     daily_greet_quota: 0,
     offer_greet_after_scan: false,
     original_requirement: '',
@@ -186,6 +189,7 @@ function collectJobFields() {
     offer_greet_after_scan: $('#j-offer-greet').value === 'true',
     ai_selection_prompt: $('#j-ai-prompt').value.trim(),
     greeting_message: $('#j-greeting').value.trim() || DEFAULT_GREETING,
+    greeting_message_2: ($('#j-greeting-2')?.value || '').trim(),
   };
 }
 
@@ -205,6 +209,7 @@ function applyFormToCurrentJob() {
   job.offer_greet_after_scan = fields.offer_greet_after_scan;
   job.ai_selection_prompt = fields.ai_selection_prompt;
   job.greeting_message = fields.greeting_message;
+  job.greeting_message_2 = fields.greeting_message_2;
   if (!Array.isArray(job.keywords)) job.keywords = [];
   if (!Array.isArray(job.preferred_keywords)) job.preferred_keywords = [];
   if (!Array.isArray(job.required_conditions)) job.required_conditions = [];
@@ -233,6 +238,9 @@ function jobToForm(name) {
   $('#j-offer-greet').value = job.offer_greet_after_scan ? 'true' : 'false';
   $('#j-ai-prompt').value = job.ai_selection_prompt || '';
   $('#j-greeting').value = job.greeting_message || state.jobConfig.default_greeting_message || DEFAULT_GREETING;
+  if ($('#j-greeting-2')) {
+    $('#j-greeting-2').value = job.greeting_message_2 || state.jobConfig.default_greeting_message_2 || DEFAULT_GREETING_2;
+  }
   renderReqChips();
   renderTechChips();
   renderKeywords();
@@ -361,6 +369,7 @@ function renderJobJson() {
         tech_conditions: job.tech_conditions || [],
         ai_selection_prompt: job.ai_selection_prompt || '',
         greeting_message: job.greeting_message || DEFAULT_GREETING,
+        greeting_message_2: job.greeting_message_2 || '',
         daily_greet_quota: Number(job.daily_greet_quota || 0),
         offer_greet_after_scan: !!job.offer_greet_after_scan,
         original_requirement: job.original_requirement || '',
@@ -426,6 +435,9 @@ function renderJobEditor() {
   else {
     $('#j-name').value = '';
     $('#j-greeting').value = state.jobConfig.default_greeting_message || DEFAULT_GREETING;
+    if ($('#j-greeting-2')) {
+      $('#j-greeting-2').value = state.jobConfig.default_greeting_message_2 || DEFAULT_GREETING_2;
+    }
     renderReqChips();
     renderTechChips();
     renderKeywords();
@@ -454,6 +466,7 @@ async function loadJobConfig() {
     issues: view.issues || [],
     global_quota_limit: view.global_quota_limit || 60,
     default_greeting_message: view.default_greeting_message || DEFAULT_GREETING,
+    default_greeting_message_2: view.default_greeting_message_2 || DEFAULT_GREETING_2,
     has_active: !!view.has_active,
   };
   ensureCurrentJob();
@@ -736,14 +749,16 @@ async function greetOneFromResults(candidateId, name, jobName) {
       toast(plan.error || '无法向该候选人打招呼');
       return;
     }
-    const message = plan.greeting_message || DEFAULT_GREETING;
+    const messages = Array.isArray(plan.greeting_messages) && plan.greeting_messages.length
+      ? plan.greeting_messages
+      : [plan.greeting_message || DEFAULT_GREETING].concat(plan.greeting_message_2 ? [plan.greeting_message_2] : []);
     const phrase = plan.confirmation_phrase || '确认发送1人';
+    const bodyPreview = messages.map((msg, idx) => `第${idx + 1}条：\n${msg}`).join('\n\n');
     const preview = [
-      `将向「${name}」发送打招呼`,
+      `将向「${name}」发送打招呼（共 ${messages.length} 条）`,
       `岗位：${jobName}`,
       '',
-      '正文：',
-      message,
+      bodyPreview,
       '',
       `请输入确认短语：${phrase}`,
     ].join('\n');
@@ -973,6 +988,7 @@ async function refreshData(includeJobConfig = true) {
       issues: view.issues || [],
       global_quota_limit: view.global_quota_limit || 60,
       default_greeting_message: view.default_greeting_message || DEFAULT_GREETING,
+      default_greeting_message_2: view.default_greeting_message_2 || DEFAULT_GREETING_2,
       has_active: !!view.has_active,
     };
     ensureCurrentJob();

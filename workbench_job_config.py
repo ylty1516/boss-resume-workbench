@@ -7,7 +7,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from constants import DAILY_GREET_GLOBAL_LIMIT, DEFAULT_GREETING_MESSAGE
+from constants import (
+    DAILY_GREET_GLOBAL_LIMIT,
+    DEFAULT_GREETING_MESSAGE,
+    DEFAULT_GREETING_MESSAGE_2,
+)
 from data_schema import JOB_CONFIG_SCHEMA_VERSION, upgrade_job_config
 from job_config_diagnostics import diagnose_job_config
 from job_config_store import load_job_config_snapshot, save_job_config_snapshot
@@ -66,6 +70,12 @@ def normalize_job_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
             continue
         message = str(rule.get("greeting_message") or "").strip()
         rule["greeting_message"] = message or DEFAULT_GREETING_MESSAGE
+        # 第二条第二条；保留用户清空后的空字符串语义（表示不发第二条）
+        if "greeting_message_2" not in rule:
+            # 兼容旧配置：没有该字段时用默认空串
+            rule["greeting_message_2"] = str(DEFAULT_GREETING_MESSAGE_2 or "")
+        else:
+            rule["greeting_message_2"] = str(rule.get("greeting_message_2") or "").strip()
         quota_raw = rule.get("daily_greet_quota", 0)
         try:
             quota = int(quota_raw or 0)
@@ -127,14 +137,25 @@ def validate_for_activate(payload: dict[str, Any]) -> list[dict[str, str]]:
         else:
             total_quota += quota
         greeting = str(rule.get("greeting_message") or "").strip()
+        greeting_2 = str(rule.get("greeting_message_2") or "").strip()
         if not greeting:
             issues.append(
                 _issue_dict(
                     severity="error",
                     code="greeting_empty",
-                    message=f"岗位「{name}」缺少招呼正文",
+                    message=f"岗位「{name}」缺少第 1 条招呼正文",
                     job_name=name,
                     suggestion="填写首次打招呼正文。",
+                )
+            )
+        if greeting_2 and greeting_2 == greeting:
+            issues.append(
+                _issue_dict(
+                    severity="warning",
+                    code="greeting_duplicate",
+                    message=f"岗位「{name}」两条招呼正文完全相同",
+                    job_name=name,
+                    suggestion="如需连发两条，建议内容有区分；否则可清空第 2 条。",
                 )
             )
         for item in diagnose_job_config(name, rule):
@@ -329,4 +350,5 @@ def load_config_view(
         "has_active": bool(active_payload and _rules_map(active_payload)),
         "global_quota_limit": DAILY_GREET_GLOBAL_LIMIT,
         "default_greeting_message": DEFAULT_GREETING_MESSAGE,
+        "default_greeting_message_2": DEFAULT_GREETING_MESSAGE_2,
     }
