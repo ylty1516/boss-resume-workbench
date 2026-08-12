@@ -1,0 +1,1718 @@
+"""LLM-based candidate evaluation for BOSS resume screening."""
+import json
+import logging
+import random
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Optional
+from constants import (
+    SCORE_THRESHOLD_PASS,
+    SCORE_THRESHOLD_RECOMMEND,
+    SCORE_THRESHOLD_STRONG,
+    LLM_MAX_TOKENS,
+    LLM_TEMPERATURE,
+    LLM_CONNECT_TIMEOUT,
+    LLM_READ_TIMEOUT_DEFAULT,
+    LLM_RELAY_READ_TIMEOUT_DEFAULT,
+    LLM_MAX_RETRIES,
+    LLM_MAX_WORKERS,
+    LLM_RELAY_MAX_WORKERS,
+    DEFAULT_AI_SELECTION_PROMPT,
+    AI_CANDIDATE_FULL_MAX_CHARS,
+)
+
+import requests
+from ai_adapter import (
+    build_request,
+    classify_api_endpoint,
+    detect_protocol,
+    friendly_http_error,
+    load_capability,
+    normalize_response,
+    save_capability,
+)
+from filtering import normalize_candidate_gender
+
+logger = logging.getLogger(__name__)
+
+# 429 限流退避延迟（秒），无 Retry-After header 时按此阶梯退避
+_BACKOFF_DELAYS = (5, 15, 30)
+_NETWORK_BACKOFF_DELAYS = (3, 8, 15)
+def _is_relay_endpoint(api_config: dict) -> bool:
+    """Return whether the configured API endpoint is a relay service."""
+    return bool(classify_api_endpoint(api_config)["is_relay"])
+
+
+def _resolve_request_timeout(api_config: dict) -> tuple[int, int]:
+    """Return provider-aware HTTP connect/read timeouts.
+
+    Connect timeout is fixed at LLM_CONNECT_TIMEOUT (10s).
+    Read timeout: user-configured llm_read_timeout > relay default (120s) > official default (60s).
+    """
+    if "llm_read_timeout" in api_config and api_config["llm_read_timeout"]:
+        read = api_config["llm_read_timeout"]
+    else:
+        read = LLM_RELAY_READ_TIMEOUT_DEFAULT if _is_relay_endpoint(api_config) else LLM_READ_TIMEOUT_DEFAULT
+    return (LLM_CONNECT_TIMEOUT, read)
+
+
+# resume prompt 构建时的额外字符缓冲（JSON 结构、format() 占位符等）
+_RESUME_PROMPT_OVERHEAD_BUFFER = 200
+_AI_LOG_REASON_LIMIT = 80
+# 网络纠错重试次数（本地 salvage 成功则不消耗）
+_JSON_FORMAT_RETRY_LIMIT = 2
+_MINIMAL_JSON_REPAIR_PROMPT = (
+    "上次返回无法解析。请只输出一个 JSON 对象，不要 Markdown、不要解释。\n"
+    '最小可用格式：{"adjustment": 0, "reason": "一句话", '
+    '"hard_condition_verdict": "unknown", "hard_condition_findings": [], '
+    '"dimension_scores": {"skill_depth": 5, "experience_quality": 5, '
+    '"industry_fit": 5, "growth_potential": 5}}\n'
+    "adjustment 为 -15 到 15 的整数。"
+)
+_EVALUATION_TOOL_NAME = "submit_candidate_evaluation"
+_EVAL_FIELD_ALIASES = {
+    "adjustment": "adjustment",
+    "score_delta": "adjustment",
+    "score_adjustment": "adjustment",
+    "delta": "adjustment",
+    "调整": "adjustment",
+    "加减分": "adjustment",
+    "分数调整": "adjustment",
+    "reason": "reason",
+    "理由": "reason",
+    "评价": "reason",
+    "说明": "reason",
+    "分析": "reason",
+    "hard_condition_verdict": "hard_condition_verdict",
+    "verdict": "hard_condition_verdict",
+    "硬条件结论": "hard_condition_verdict",
+    "硬条件": "hard_condition_verdict",
+    "hard_condition_findings": "hard_condition_findings",
+    "findings": "hard_condition_findings",
+    "硬条件明细": "hard_condition_findings",
+    "dimension_scores": "dimension_scores",
+    "dimensions": "dimension_scores",
+    "维度评分": "dimension_scores",
+    "维度": "dimension_scores",
+}
+_EVALUATION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": _EVALUATION_TOOL_NAME,
+        "description": "提交候选人匹配度及硬条件评估结果",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "adjustment": {"type": "integer", "minimum": -15, "maximum": 15},
+                "reason": {"type": "string"},
+                "hard_condition_verdict": {
+                    "type": "string",
+                    "enum": ["pass", "fail", "unknown"],
+                },
+                "hard_condition_findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "condition": {"type": "string"},
+                            "verdict": {
+                                "type": "string",
+                                "enum": ["pass", "fail", "unknown"],
+                            },
+                            "evidence": {"type": "string"},
+                            "confidence": {
+                                "type": "string",
+                                "enum": ["high", "medium", "low"],
+                            },
+                        },
+                        "required": ["condition", "verdict", "evidence", "confidence"],
+                    },
+                },
+                "dimension_scores": {
+                    "type": "object",
+                    "properties": {
+                        "skill_depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "技能掌握深度"},
+                        "experience_quality": {"type": "integer", "minimum": 1, "maximum": 10, "description": "经验质量"},
+                        "industry_fit": {"type": "integer", "minimum": 1, "maximum": 10, "description": "行业匹配"},
+                        "growth_potential": {"type": "integer", "minimum": 1, "maximum": 10, "description": "发展潜力"},
+                    },
+                    "required": ["skill_depth", "experience_quality", "industry_fit", "growth_potential"],
+                },
+            },
+            "required": [
+                "adjustment",
+                "reason",
+                "hard_condition_verdict",
+                "hard_condition_findings",
+                "dimension_scores",
+            ],
+        },
+    },
+}
+
+_DIMENSION_LABELS = {
+    "skill_depth": "技能深度",
+    "experience_quality": "经验质量",
+    "industry_fit": "行业匹配",
+    "growth_potential": "发展潜力",
+}
+
+
+@dataclass
+class LLMEvalResult:
+    """Result of a single LLM evaluation call."""
+    success: bool
+    adjustment: int = 0       # -15 ~ +15
+    reason: str = ""          # 失败诊断信息（面向排查，含端点与响应摘要）
+    model: str = ""
+    hard_condition_verdict: str = "unknown"
+    hard_condition_findings: list[dict[str, Any]] | None = None
+    dimension_scores: dict[str, int] | None = None
+
+
+_SYSTEM_PROMPT = (
+    "你是教育培训机构的资深招聘助手。第一轮硬条件已筛过，你根据完整候选人信息做第二轮精选。\n"
+    "返回严格的 JSON 对象（不要包含其他文字）：\n"
+    '{"adjustment": 整数(-15到+15), "hard_condition_verdict": "pass|fail|unknown", '
+    '"hard_condition_findings": [{"condition":"条件","verdict":"fail","evidence":"候选人原文","confidence":"high|medium|low"}], '
+    '"dimension_scores": {"skill_depth": 1-10, "experience_quality": 1-10, "industry_fit": 1-10, "growth_potential": 1-10}, '
+    '"reason": "100字以内评估理由"}\n'
+    "硬条件结论必须引用候选人原文；推测、大概率、疑似只能返回 unknown，不能返回 fail。\n"
+    "评分标准：\n"
+    "+12~+15: 高度匹配，有明显优势\n"
+    "+5~+11: 较为匹配，有加分项\n"
+    "+1~+4: 略有加分\n"
+    "0: 基本匹配，无特别加减分\n"
+    "-1~-5: 存在不匹配之处\n"
+    "-6~-10: 明显不匹配\n"
+    "-11~-15: 严重不匹配\n"
+    "维度评分标准（各维度 1-10）：\n"
+    "- skill_depth：带班/授课/学科能力深度（1=了解概念，5=能独立带，10=专家）\n"
+    "- experience_quality：经验质量（1=水经历，5=正常，10=扎实可复用）\n"
+    "- industry_fit：教育/托教匹配（1=完全跨行，5=相关，10=高度对口）\n"
+    "- growth_potential：稳定性与发展（1=高风险，5=稳定，10=值得培养）"
+)
+
+_USER_TEMPLATE = (
+    "## 岗位需求\n{job_requirement}\n\n"
+    "{hard_conditions}"
+    "## 候选人信息\n{candidate_summary}\n\n"
+    "请评估匹配度，返回 JSON。"
+)
+
+
+# ── 二次评估（基于完整简历） ──
+
+_RESUME_SYSTEM_PROMPT = (
+    "你是一个资深技术招聘助手。你已获得候选人的完整简历，请基于简历内容进行深度评估。\n"
+    "重点关注：项目经历的深度和技术复杂度、量化成果、技能匹配度、职业发展轨迹。\n"
+    "返回严格的 JSON 对象（不要包含其他文字）：\n"
+    '{"adjustment": 整数(-15到+15), "dimension_scores": {"skill_depth": 1-10, "experience_quality": 1-10, "industry_fit": 1-10, "growth_potential": 1-10}, "reason": "200字以内详细评估，含优势与顾虑"}\n'
+    "评分标准：\n"
+    "+12~+15: 简历展现出色的项目深度和成果量化\n"
+    "+5~+11: 简历有明确的加分信息\n"
+    "+1~+4: 简历略有加分\n"
+    "0: 简历未提供显著新信息\n"
+    "-1~-5: 简历暴露不匹配之处\n"
+    "-6~-10: 简历显示明显不适合\n"
+    "-11~-15: 简历显示严重不适合\n"
+    "维度评分标准（各维度 1-10，基于简历内容判断，替代一次评估的维度评分）：\n"
+    "- skill_depth：技能掌握深度（1=了解概念，5=熟练应用，10=专家级）\n"
+    "- experience_quality：经验质量（1=水经验，5=正常，10=顶级项目）\n"
+    "- industry_fit：行业匹配（1=完全跨行，5=相关行业，10=同行业）\n"
+    "- growth_potential：发展潜力（1=停滞，5=稳定，10=快速上升）"
+)
+
+_RESUME_USER_TEMPLATE = (
+    "## 岗位需求\n{job_requirement}\n\n"
+    "{hard_conditions}"
+    "## 一次评估结论\n规则分：{rule_score}，AI调整：{llm_adjustment}，理由：{llm_reason}\n\n"
+    "## 候选人完整简历\n{resume_text}\n\n"
+    "请基于简历内容做二次评估，返回 JSON。"
+)
+
+
+def _clean_summary_line(value: Any) -> str:
+    """Normalize one summary value for compact prompt usage."""
+    text = str(value or '').replace('\r', '\n')
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def _truncate_text(text: str, limit: int) -> str:
+    """Return text capped to limit chars, preserving a visible truncation marker."""
+    text = _clean_summary_line(text)
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "..."
+
+
+def _format_ai_log_summary(candidate: dict[str, Any], reason: str, score: int) -> str:
+    """Return a compact one-line AI result for the runtime log."""
+    if candidate.get('qualification_status') == 'rejected':
+        conclusion = "硬条件淘汰"
+    elif score < SCORE_THRESHOLD_PASS:
+        conclusion = "评分淘汰"
+    elif candidate.get('qualification_status') == 'manual_review' or candidate.get('manual_review_required'):
+        conclusion = "待确认"
+    else:
+        conclusion = "通过"
+
+    compact_reason = re.sub(r'\s+', ' ', reason or '').strip()
+    if not compact_reason:
+        compact_reason = "未提供评估理由"
+    if len(compact_reason) > _AI_LOG_REASON_LIMIT:
+        compact_reason = compact_reason[:_AI_LOG_REASON_LIMIT].rstrip() + "…"
+    return f"{conclusion}：{compact_reason}"
+
+
+def _candidate_gender_for_prompt(candidate: dict[str, Any]) -> str:
+    """Return canonical gender for AI prompts, including legacy BOSS codes."""
+    structured = candidate.get('structured') or {}
+    for value in (candidate.get('gender'), structured.get('gender')):
+        gender = normalize_candidate_gender(value)
+        if gender:
+            return gender
+    for line in str(candidate.get('summary') or '').splitlines():
+        if line.strip().startswith(("性别：", "性别:")):
+            return normalize_candidate_gender(line) or ""
+    return ""
+
+
+def _build_llm_summary_from_api_profile(candidate: dict, profile: dict, max_chars: int) -> str:
+    """Build LLM candidate summary directly from structured API profile.
+
+    Produces the same output format as the text-parsing path but avoids
+    re-parsing the flat text summary with regex.
+    """
+    lines: list[str] = []
+
+    # --- Header fields (same as text path) ---
+    name = candidate.get('name')
+    if name:
+        lines.append(f"姓名：{name}")
+    gender = _candidate_gender_for_prompt(candidate)
+    if gender:
+        lines.append(f"性别：{gender}")
+    lines.append(f"规则评分：{candidate.get('match_score', 0)}")
+    if candidate.get('recommend_level'):
+        lines.append(f"规则推荐：{candidate.get('recommend_level')}")
+    if candidate.get('skill_match_ratio'):
+        lines.append(f"技能匹配：{candidate.get('skill_match_ratio')}")
+    skill_matches = candidate.get('skill_matches') or []
+    if skill_matches:
+        skill_names = []
+        for item in skill_matches:
+            if isinstance(item, dict):
+                skill_names.append(str(item.get('name', '')).strip())
+            else:
+                skill_names.append(str(item).strip())
+        skill_names = [s for s in skill_names if s]
+        if skill_names:
+            lines.append("命中技能：" + "、".join(skill_names[:20]))
+
+    risk_flags = candidate.get('risk_flags') or []
+    if risk_flags:
+        lines.append("风险提示：" + "；".join(str(flag) for flag in risk_flags if flag))
+
+    # Personal summary (from API geekDesc)
+    personal = profile.get('personal_summary', '')
+    if personal:
+        lines.append("基础摘要：" + _truncate_text(personal, 600))
+
+    # --- Education ---
+    edus = profile.get('educations') or []
+    if edus:
+        edu_parts = []
+        for edu in edus[:5]:
+            parts = [v for v in (edu.get('school'), edu.get('major'),
+                                 edu.get('degree'), edu.get('start'), edu.get('end')) if v]
+            edu_parts.append(" ".join(parts))
+        lines.append("教育经历：" + _truncate_text("；".join(edu_parts), 700))
+
+    # --- Work experience ---
+    works = profile.get('works') or []
+    if works:
+        work_parts = []
+        for w in works[:5]:
+            parts = [v for v in (w.get('company'), w.get('position'),
+                                 w.get('category'), w.get('start'), w.get('end')) if v]
+            work_parts.append(" ".join(parts))
+        lines.append("工作经历：" + _truncate_text("；".join(work_parts), 800))
+
+    # --- Work responsibilities ---
+    if works:
+        resp_parts = []
+        for w in works[:5]:
+            r = w.get('responsibility', '')
+            if r:
+                resp_parts.append(r)
+        if resp_parts:
+            lines.append("工作职责：" + _truncate_text("；".join(resp_parts), 1600))
+
+    # --- Skills from work emphasis ---
+    if works:
+        tags: list[str] = []
+        seen: set[str] = set()
+        for w in works:
+            for tag in (w.get('skills') or []):
+                tag = tag.strip()
+                if tag and tag not in seen:
+                    seen.add(tag)
+                    tags.append(tag)
+        if tags:
+            lines.append("技能标签：" + "、".join(tags[:40]))
+
+    # --- Rule explanation (from candidate, same as text path) ---
+    explanation = candidate.get('score_explanation') or []
+    if explanation:
+        explanation_text = "；".join(_clean_summary_line(item) for item in explanation[:8] if item)
+        if explanation_text:
+            lines.append("规则解释：" + _truncate_text(explanation_text, 500))
+
+    # 尽量附上卡片/摘要原文
+    raw_summary = str(candidate.get('summary') or '').strip()
+    if raw_summary:
+        lines.append("完整信息：")
+        lines.append(raw_summary)
+
+    compact = "\n".join(line for line in lines if line)
+    if len(compact) <= max_chars:
+        return compact
+    return compact[:max_chars].rstrip() + "..."
+
+
+def build_llm_candidate_summary(
+    candidate: dict,
+    max_chars: int | None = None,
+    *,
+    full: bool = False,
+) -> str:
+    """Build candidate text for second-round AI selection.
+
+    full=True 尽量塞完整一轮保留信息（评估批次使用）；默认短摘要兼容旧逻辑。
+    """
+    if max_chars is None:
+        max_chars = AI_CANDIDATE_FULL_MAX_CHARS if full else 4000
+    api_profile = candidate.get('_api_profile')
+    if api_profile:
+        return _build_llm_summary_from_api_profile(candidate, api_profile, max_chars)
+
+    summary = str(candidate.get('summary') or '')
+    sections: dict[str, list[str]] = {
+        '教育经历': [],
+        '工作经历': [],
+        '工作职责': [],
+        '技能标签': [],
+    }
+    other_lines: list[str] = []
+
+    for raw_line in summary.splitlines():
+        line = _clean_summary_line(raw_line)
+        if not line:
+            continue
+        if line.startswith(("性别：", "性别:")):
+            continue
+        matched = False
+        for label in sections:
+            prefix = f"{label}："
+            if line.startswith(prefix):
+                value = line[len(prefix):].strip()
+                if value:
+                    sections[label].append(value)
+                matched = True
+                break
+        if not matched:
+            other_lines.append(line)
+
+    lines: list[str] = []
+    name = candidate.get('name')
+    if name:
+        lines.append(f"姓名：{name}")
+    gender = _candidate_gender_for_prompt(candidate)
+    if gender:
+        lines.append(f"性别：{gender}")
+    lines.append(f"规则评分：{candidate.get('match_score', 0)}")
+    if candidate.get('recommend_level'):
+        lines.append(f"规则推荐：{candidate.get('recommend_level')}")
+    if candidate.get('skill_match_ratio'):
+        lines.append(f"技能匹配：{candidate.get('skill_match_ratio')}")
+    skill_matches = candidate.get('skill_matches') or []
+    if skill_matches:
+        skill_names = []
+        for item in skill_matches:
+            if isinstance(item, dict):
+                skill_names.append(str(item.get('name', '')).strip())
+            else:
+                skill_names.append(str(item).strip())
+        skill_names = [item for item in skill_names if item]
+        if skill_names:
+            lines.append("命中技能：" + "、".join(skill_names[:20]))
+
+    risk_flags = candidate.get('risk_flags') or []
+    if risk_flags:
+        lines.append("风险提示：" + "；".join(str(flag) for flag in risk_flags if flag))
+
+    if other_lines:
+        lines.append("基础摘要：" + _truncate_text("；".join(other_lines[:6]), 600))
+
+    if sections['教育经历']:
+        edu_text = "；".join(_truncate_text(item, 250) for item in sections['教育经历'][:5])
+        lines.append("教育经历：" + edu_text)
+
+    if sections['工作经历']:
+        work_text = "；".join(_truncate_text(item, 300) for item in sections['工作经历'][:5])
+        lines.append("工作经历：" + work_text)
+
+    if sections['工作职责']:
+        responsibility_text = "；".join(_truncate_text(item, 450) for item in sections['工作职责'][:5])
+        lines.append("工作职责：" + responsibility_text)
+
+    if sections['技能标签']:
+        tags: list[str] = []
+        seen: set[str] = set()
+        for item in sections['技能标签']:
+            for tag in re.split(r'[、,，;/；\s]+', item):
+                tag = tag.strip()
+                if tag and tag not in seen:
+                    seen.add(tag)
+                    tags.append(tag)
+        if tags:
+            lines.append("技能标签：" + "、".join(tags[:40]))
+
+    explanation = candidate.get('score_explanation') or []
+    if explanation:
+        explanation_text = "；".join(_clean_summary_line(item) for item in explanation[:8] if item)
+        if explanation_text:
+            lines.append("规则解释：" + _truncate_text(explanation_text, 500))
+
+    # 二轮选择：附上第一轮保留的完整原文
+    if full and summary.strip():
+        lines.append("完整信息：")
+        lines.append(summary.strip())
+
+    compact = "\n".join(line for line in lines if line)
+    if len(compact) <= max_chars:
+        return compact
+    return compact[:max_chars].rstrip() + "..."
+
+
+def resolve_eval_system_prompt(
+    api_config: dict | None = None,
+    *,
+    job_prompt: str | None = None,
+    rule: dict | None = None,
+) -> str:
+    """Return system prompt for second-round AI selection.
+
+    Priority: job_prompt / rule.ai_selection_prompt > api_config.eval_system_prompt
+    > DEFAULT_AI_SELECTION_PROMPT. JSON scoring contract is always appended unless
+    the custom text already contains the adjustment schema.
+    """
+    custom = str(job_prompt or "").strip()
+    if not custom and isinstance(rule, dict):
+        custom = str(rule.get("ai_selection_prompt") or "").strip()
+    if not custom:
+        custom = str((api_config or {}).get("eval_system_prompt") or "").strip()
+    if not custom:
+        custom = DEFAULT_AI_SELECTION_PROMPT
+    if '"adjustment"' in custom or ("adjustment" in custom and "JSON" in custom):
+        return custom
+    return f"{custom}\n\n{_SYSTEM_PROMPT}"
+
+
+def _build_prompt(
+    job_requirement: str,
+    candidate_summary: str,
+    hard_conditions: str = "",
+    api_config: dict | None = None,
+    *,
+    job_prompt: str | None = None,
+    rule: dict | None = None,
+) -> list:
+    """Build chat messages for LLM evaluation."""
+    return [
+        {
+            "role": "system",
+            "content": resolve_eval_system_prompt(
+                api_config, job_prompt=job_prompt, rule=rule
+            ),
+        },
+        {"role": "user", "content": _USER_TEMPLATE.format(
+            job_requirement=job_requirement,
+            hard_conditions=hard_conditions,
+            candidate_summary=candidate_summary,
+        )},
+    ]
+
+
+def _use_forced_function_output(api_config: dict[str, Any]) -> bool:
+    """Return whether the configured model should use forced function output."""
+    base_url = str(api_config.get('base_url') or '').lower()
+    model = str(api_config.get('model') or '').lower()
+    return 'dashscope.aliyuncs.com' in base_url and model.startswith('qwen3.7')
+
+
+def _message_content_to_text(content: Any) -> str:
+    """Normalize OpenAI/Anthropic-style message content to plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content") or ""
+                if text:
+                    parts.append(str(text))
+        return "\n".join(parts)
+    return str(content)
+
+
+def _extract_evaluation_payload(message: dict[str, Any], use_tool_output: bool) -> str:
+    """Extract evaluation JSON from a tool call or normal assistant content."""
+    if use_tool_output:
+        for tool_call in message.get("tool_calls") or []:
+            function = tool_call.get("function") or {}
+            name = str(function.get("name") or "")
+            if name in {_EVALUATION_TOOL_NAME, ""} or not name:
+                args = function.get("arguments") or ""
+                if isinstance(args, dict):
+                    return json.dumps(args, ensure_ascii=False)
+                return str(args)
+        # 部分端点强制 tool 名不一致，回落任意 tool_calls 参数
+        for tool_call in message.get("tool_calls") or []:
+            function = tool_call.get("function") or {}
+            args = function.get("arguments") or ""
+            if args:
+                if isinstance(args, dict):
+                    return json.dumps(args, ensure_ascii=False)
+                return str(args)
+    content = _message_content_to_text(message.get("content")).strip()
+    if content:
+        return content
+    reasoning = _message_content_to_text(message.get("reasoning_content")).strip()
+    if reasoning:
+        return reasoning
+    # 少数兼容层把正文塞在 refusal / output_text
+    for key in ("output_text", "refusal"):
+        alt = _message_content_to_text(message.get(key)).strip()
+        if alt:
+            return alt
+    return ""
+
+
+def _strip_model_noise(text: str) -> str:
+    """Remove think tags / BOM / zero-width noise common on reasoning models."""
+    cleaned = str(text or "")
+    cleaned = cleaned.replace("\ufeff", "").replace("\u200b", "")
+    cleaned = re.sub(
+        r"<think(?:ing)?\b[^>]*>.*?</think(?:ing)?>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"</?think(?:ing)?\b[^>]*>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip()
+
+
+def _extract_balanced_json_object(text: str) -> str | None:
+    """Return the first top-level {...} span with brace balance, if any."""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return None
+
+
+def _repair_json_text(text: str) -> str:
+    """Repair common model JSON formatting mistakes without changing values."""
+    repaired = _strip_model_noise(text)
+    # 多段 fence：只剥最外层
+    repaired = re.sub(r"^```(?:json|JSON)?\s*", "", repaired)
+    repaired = re.sub(r"\s*```\s*$", "", repaired)
+    repaired = (
+        repaired
+        .replace("“", '"')
+        .replace("”", '"')
+        .replace("‘", "'")
+        .replace("’", "'")
+        .replace("：", ":")
+        .replace("，", ",")
+        .replace("True", "true")
+        .replace("False", "false")
+        .replace("None", "null")
+    )
+    # +12 非法 JSON → 12
+    repaired = re.sub(r"(:\s*)\+(\d+)", r"\1\2", repaired)
+    # 单引号键/值粗修（仅当几乎没有双引号时）
+    if repaired.count('"') < 2 and "'" in repaired:
+        repaired = re.sub(r"'([^']*)'", r'"\1"', repaired)
+    # 去 // 行注释与 /* */
+    repaired = re.sub(r"//.*?$", "", repaired, flags=re.MULTILINE)
+    repaired = re.sub(r"/\*.*?\*/", "", repaired, flags=re.DOTALL)
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+    repaired = re.sub(r"}\s*{", "},{", repaired)
+    repaired = re.sub(
+        r'([}"\]0-9truefalsenull])\s*\n\s*(?="[^"\n]+"\s*:)',
+        r"\1,\n",
+        repaired,
+        flags=re.IGNORECASE,
+    )
+    return repaired.strip()
+
+
+def _normalize_eval_keys(data: dict[str, Any]) -> dict[str, Any]:
+    """Map Chinese / alias keys onto the canonical evaluation schema."""
+    normalized: dict[str, Any] = {}
+    for key, value in data.items():
+        canon = _EVAL_FIELD_ALIASES.get(str(key).strip().lower())
+        if canon is None:
+            canon = _EVAL_FIELD_ALIASES.get(str(key).strip())
+        if canon is None:
+            continue
+        if canon not in normalized or normalized[canon] in (None, "", [], {}):
+            normalized[canon] = value
+    return normalized
+
+
+def _coerce_eval_dict(data: dict[str, Any]) -> dict:
+    """Validate and clamp a partially filled evaluation dict."""
+    data = _normalize_eval_keys(data)
+
+    adjustment = data.get("adjustment", 0)
+    if not isinstance(adjustment, (int, float)):
+        try:
+            adjustment = int(str(adjustment).strip().lstrip("+"))
+        except (TypeError, ValueError):
+            adjustment = 0
+    adjustment = max(-15, min(15, int(adjustment)))
+
+    reason = str(data.get("reason", "") or "").strip()
+    if len(reason) > 200:
+        reason = reason[:200]
+
+    verdict = str(data.get("hard_condition_verdict", "unknown") or "unknown").lower()
+    if verdict in {"通过", "pass", "ok", "yes", "true"}:
+        verdict = "pass"
+    elif verdict in {"不通过", "fail", "no", "false", "reject"}:
+        verdict = "fail"
+    elif verdict not in {"pass", "fail", "unknown"}:
+        verdict = "unknown"
+
+    raw_findings = data.get("hard_condition_findings", [])
+    findings: list[dict[str, Any]] = []
+    if isinstance(raw_findings, list):
+        for item in raw_findings[:10]:
+            if not isinstance(item, dict):
+                continue
+            item_verdict = str(item.get("verdict", "unknown")).lower()
+            if item_verdict in {"通过", "pass", "ok"}:
+                item_verdict = "pass"
+            elif item_verdict in {"不通过", "fail", "no"}:
+                item_verdict = "fail"
+            elif item_verdict not in {"pass", "fail", "unknown"}:
+                item_verdict = "unknown"
+            confidence = str(item.get("confidence", "low")).lower()
+            findings.append({
+                "condition": str(item.get("condition", "") or "").strip()[:100],
+                "verdict": item_verdict,
+                "evidence": str(item.get("evidence", "") or "").strip()[:300],
+                "confidence": confidence if confidence in {"high", "medium", "low"} else "low",
+            })
+
+    raw_dims = data.get("dimension_scores", {})
+    dimension_scores: dict[str, int] = {}
+    if isinstance(raw_dims, dict):
+        dim_aliases = {
+            "skill_depth": "skill_depth",
+            "技能深度": "skill_depth",
+            "experience_quality": "experience_quality",
+            "经验质量": "experience_quality",
+            "industry_fit": "industry_fit",
+            "行业匹配": "industry_fit",
+            "growth_potential": "growth_potential",
+            "发展潜力": "growth_potential",
+        }
+        for key, val in raw_dims.items():
+            dim_key = dim_aliases.get(str(key).strip(), dim_aliases.get(str(key).strip().lower()))
+            if not dim_key:
+                continue
+            if isinstance(val, (int, float)):
+                dimension_scores[dim_key] = max(1, min(10, int(val)))
+            else:
+                try:
+                    dimension_scores[dim_key] = max(1, min(10, int(str(val).strip())))
+                except (TypeError, ValueError):
+                    continue
+
+    return {
+        "adjustment": adjustment,
+        "reason": reason,
+        "hard_condition_verdict": verdict,
+        "hard_condition_findings": findings,
+        "dimension_scores": dimension_scores,
+    }
+
+
+def _salvage_eval_from_text(text: str) -> dict | None:
+    """Last-resort extraction when the model mixes prose and partial JSON."""
+    raw = _strip_model_noise(text)
+    if not raw:
+        return None
+    adj_match = re.search(
+        r"[\"']?(?:adjustment|score_delta|score_adjustment|delta|调整|加减分|分数调整)"
+        r"[\"']?\s*[:=：]\s*\+?(-?\d+)",
+        raw,
+        re.IGNORECASE,
+    )
+    if not adj_match:
+        # 常见：adjustment 单独一行 / 加分 +12
+        adj_match = re.search(
+            r"(?:adjustment|加减分)\s*[=：:]\s*\+?(-?\d+)",
+            raw,
+            re.IGNORECASE,
+        )
+    if not adj_match:
+        return None
+    reason_match = re.search(
+        r"[\"']?(?:reason|理由|评价|说明|分析)[\"']?\s*[:=：]\s*[\"']([^\"']{1,300})[\"']",
+        raw,
+        re.IGNORECASE,
+    )
+    if not reason_match:
+        reason_match = re.search(
+            r"[\"']?(?:reason|理由|评价|说明)[\"']?\s*[:=：]\s*([^\n\r]{1,200})",
+            raw,
+            re.IGNORECASE,
+        )
+    reason = ""
+    if reason_match:
+        reason = reason_match.group(1).strip().strip(",").strip()
+        if reason.endswith("}"):
+            reason = reason[:-1].strip()
+    return _coerce_eval_dict({
+        "adjustment": int(adj_match.group(1)),
+        "reason": reason or "模型输出非标准 JSON，已本地容错解析",
+        "hard_condition_verdict": "unknown",
+        "hard_condition_findings": [],
+        "dimension_scores": {},
+    })
+
+
+def _parse_response(text: str) -> dict:
+    """Parse LLM response text into a normalized evaluation dict.
+
+    Handles: plain JSON, markdown fences, Chinese punctuation/aliases,
+    trailing prose, +N numbers, and last-resort field salvage.
+    Clamps adjustment to [-15, +15].
+    Raises ValueError if unparseable.
+    """
+    if not text or not str(text).strip():
+        raise ValueError("Empty response")
+
+    cleaned = _strip_model_noise(text)
+    candidates: list[str] = [cleaned]
+
+    fence = re.search(r"```(?:json|JSON)?\s*([\s\S]*?)\s*```", cleaned)
+    if fence:
+        candidates.insert(0, fence.group(1).strip())
+
+    balanced = _extract_balanced_json_object(cleaned)
+    if balanced:
+        candidates.insert(0, balanced)
+
+    # 带 adjustment 的宽松匹配（旧路径）
+    loose = re.search(r"\{.*(?:[\"“]adjustment[\"”]|调整|加减分).*\}", cleaned, re.DOTALL)
+    if loose:
+        candidates.append(loose.group(0))
+
+    seen: set[str] = set()
+    last_error: Exception | None = None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        for payload in (candidate, _repair_json_text(candidate)):
+            if not payload or payload in seen:
+                continue
+            seen.add(payload)
+            try:
+                data = json.loads(payload)
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                last_error = exc
+                continue
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                data = data[0]
+            if not isinstance(data, dict):
+                last_error = ValueError(f"Expected dict, got {type(data).__name__}")
+                continue
+            return _coerce_eval_dict(data)
+
+    salvaged = _salvage_eval_from_text(cleaned)
+    if salvaged is not None:
+        return salvaged
+
+    hint = f" ({last_error})" if last_error else ""
+    raise ValueError(f"Cannot extract JSON from: {cleaned[:100]}{hint}")
+
+
+def _validated_hard_failures(
+    candidate: dict[str, Any],
+    findings: list[dict[str, Any]] | None,
+    hard_conditions: str,
+    rule: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Validate high-confidence LLM findings with deterministic text rules."""
+    from filtering import parse_experience_months
+
+    summary = str(candidate.get('summary') or '')
+    compact_summary = re.sub(r'\s+', '', summary)
+    min_exp_match = re.search(r'经验：≥(\d+)年', hard_conditions)
+    requires_regular_bachelor = '统招本科' in hard_conditions
+    explicit_non_regular = (
+        "自考", "成教", "函授", "夜大", "网络教育", "继续教育", "非统招",
+        "专升本", "电大", "远程教育", "成人高考", "成人教育", "业余",
+        "第一学历为大专", "第一学历为专科",
+        "2年制本科", "两年制本科", "二年制本科", "3年制本科", "三年制本科",
+    )
+
+    # 从 rule 提取阈值，用于年龄/薪资/地点验证
+    max_age = rule.get('max_age') if rule else None
+    salary_max = rule.get('salary_max') if rule else None
+    required_locations: list[str] = []
+    if rule and rule.get('work_location'):
+        required_locations = [loc.strip() for loc in re.split(r'[/、]', rule['work_location']) if loc.strip()]
+
+    validated = []
+    for finding in findings or []:
+        if finding.get('verdict') != 'fail' or finding.get('confidence') != 'high':
+            continue
+        evidence = str(finding.get('evidence') or '').strip()
+        if not evidence or re.sub(r'\s+', '', evidence) not in compact_summary:
+            continue
+        condition = str(finding.get('condition') or '')
+        if '经验' in condition and min_exp_match:
+            months = parse_experience_months(evidence)
+            if months is not None and months < int(min_exp_match.group(1)) * 12:
+                validated.append(finding)
+        elif ('学历' in condition or '统招' in condition) and requires_regular_bachelor:
+            if (
+                any(term in evidence for term in explicit_non_regular)
+                or re.search(r'(?:大专|专科).{0,40}(?:后修|后续|在读|取得|升读).{0,20}本科', evidence)
+            ):
+                validated.append(finding)
+        elif '年龄' in condition and max_age is not None:
+            age_match = re.search(r'(\d+)\s*岁', evidence)
+            if age_match and int(age_match.group(1)) > max_age:
+                validated.append(finding)
+        elif ('薪资' in condition or '薪' in condition) and salary_max is not None:
+            salary_match = re.search(r'(\d+)\s*[kK]', evidence)
+            if salary_match and int(salary_match.group(1)) >= salary_max + 1:
+                validated.append(finding)
+        elif '求职状态' in condition or '不考虑' in condition:
+            if '暂不考虑' in evidence or '不考虑' in evidence:
+                validated.append(finding)
+        elif ('地点' in condition or '城市' in condition) and required_locations:
+            # 从 evidence 提取候选人期望城市（"期望北京" 或 "候选人北京"）
+            city_match = re.search(r'(?:期望|候选人.{0,4})([一-龥]{2,4}(?:市)?)', evidence)
+            candidate_city = city_match.group(1).replace('市', '') if city_match else evidence.replace('市', '')
+            if not any(loc in candidate_city for loc in required_locations):
+                validated.append(finding)
+    return validated
+
+
+def _call_llm_api(messages: list, api_config: dict, api_key: str,
+                    stop_event=None, request_label: str = "") -> LLMEvalResult:
+    """Call LLM API and return evaluation result.
+
+    Uses the provider-aware adapter and retries transient failures.
+    """
+    try:
+        import certifi
+        verify_path = certifi.where()
+    except ImportError:
+        verify_path = True
+
+    base_url = api_config.get('base_url', '').rstrip('/')
+    model = api_config.get('model', '')
+
+    if not base_url or not model:
+        return LLMEvalResult(success=False, reason="API config incomplete")
+
+    # 排查定位用：所有失败原因都带上模型与端点
+    from urllib.parse import urlparse
+    endpoint_tag = f"{model}@{urlparse(base_url).hostname or base_url}"
+
+    cached = None if api_config.get("_ignore_capability_cache") else load_capability(api_config)
+    protocol_name = detect_protocol(api_config)
+    if cached:
+        use_tool_output = cached.get("output_mode") == "tool"
+        # capability 明确记 False 才关；缺省 True（OpenAI 兼容）
+        if cached.get("json_mode") is False:
+            use_json_mode = False
+        else:
+            use_json_mode = protocol_name != "anthropic"
+    else:
+        use_tool_output = bool(
+            api_config.get("_probe_output_mode")
+            or _use_forced_function_output(api_config)
+            or protocol_name == "anthropic"
+        )
+        use_json_mode = (
+            protocol_name != "anthropic"
+            and not bool(api_config.get("_disable_json_mode"))
+        )
+
+    def _make_request(tool_output: bool, *, json_mode: bool = False):
+        return build_request(
+            api_config,
+            api_key,
+            messages,
+            max_tokens=LLM_MAX_TOKENS,
+            temperature=0 if tool_output else LLM_TEMPERATURE,
+            tool=_EVALUATION_TOOL if tool_output else None,
+            force_tool=tool_output,
+            # 结构化评分不需要深度推理；Kimi Coding 端点的 k3 推理
+            # 实测 54-90 秒且不稳定，关闭后约 4 秒返回
+            disable_thinking=True,
+            json_mode=bool(json_mode and not tool_output),
+        )
+
+    url, headers, body, protocol = _make_request(
+        use_tool_output, json_mode=use_json_mode and not use_tool_output
+    )
+    timeout = _resolve_request_timeout(api_config)
+    max_retries = LLM_MAX_RETRIES
+    last_error = None
+    json_format_retries = 0
+
+    session = requests.Session()
+    try:
+        for attempt in range(max_retries):
+            try:
+                response = session.post(
+                    url, json=body, headers=headers,
+                    timeout=timeout, verify=verify_path,
+                )
+
+                # stop_event 触发后，响应返回时直接丢弃，不再处理
+                if stop_event and stop_event.is_set():
+                    return LLMEvalResult(success=False, reason="Stopped")
+
+                if response.status_code == 200:
+                    resp_data = response.json()
+                    message, finish_reason = normalize_response(protocol, resp_data)
+                    content = _extract_evaluation_payload(message, use_tool_output)
+                    try:
+                        parsed = _parse_response(content)
+                    except (json.JSONDecodeError, ValueError) as parse_error:
+                        if use_tool_output:
+                            use_tool_output = False
+                            url, headers, body, protocol = _make_request(
+                                False, json_mode=use_json_mode
+                            )
+                            save_capability(api_config, {
+                                "status": "limited",
+                                "protocol": protocol,
+                                "output_mode": "json_text",
+                                "json_mode": use_json_mode,
+                                "message": "工具调用返回不可解析，已自动改用 JSON 文本",
+                            })
+                            last_error = "工具调用输出不可解析"
+                            continue
+                        if json_format_retries < _JSON_FORMAT_RETRY_LIMIT:
+                            json_format_retries += 1
+                            print(
+                                "  [WARN] AI 返回格式异常，正在自动纠正并重试"
+                                f"（{json_format_retries}/{_JSON_FORMAT_RETRY_LIMIT}）"
+                            )
+                            body["messages"] = messages + [
+                                {"role": "assistant", "content": content[:2000]},
+                                {
+                                    "role": "user",
+                                    "content": _MINIMAL_JSON_REPAIR_PROMPT,
+                                },
+                            ]
+                            body["temperature"] = 0
+                            if use_json_mode:
+                                body["response_format"] = {"type": "json_object"}
+                            last_error = "AI 返回格式错误"
+                            continue
+                        error_position = getattr(parse_error, 'pos', None)
+                        detail = f"，位置 {error_position}" if error_position is not None else ""
+                        return LLMEvalResult(
+                            success=False,
+                            reason=(
+                                f"AI 返回格式错误（自动纠正后仍无法解析；"
+                                f"结束原因 {finish_reason}，返回长度 {len(content)}{detail}）"
+                            ),
+                            model=model,
+                        )
+                    save_capability(api_config, {
+                        "status": "compatible" if use_tool_output else "limited",
+                        "protocol": protocol,
+                        "output_mode": "tool" if use_tool_output else "json_text",
+                        "json_mode": bool(use_json_mode and not use_tool_output),
+                        "message": (
+                            "支持结构化工具调用"
+                            if use_tool_output
+                            else (
+                                "JSON 文本 + response_format"
+                                if use_json_mode
+                                else "使用 JSON 文本兼容模式"
+                            )
+                        ),
+                    })
+                    return LLMEvalResult(
+                        success=True,
+                        adjustment=parsed['adjustment'],
+                        reason=parsed['reason'],
+                        model=model,
+                        hard_condition_verdict=parsed['hard_condition_verdict'],
+                        hard_condition_findings=parsed['hard_condition_findings'],
+                        dimension_scores=parsed.get('dimension_scores'),
+                    )
+                elif response.status_code == 429:
+                    # Rate limited — respect Retry-After header, fallback to 5/15/30s
+                    retry_after = response.headers.get('Retry-After')
+                    if retry_after and retry_after.isdigit():
+                        delay = int(retry_after) + random.uniform(0, 1)
+                    else:
+                        delay = _BACKOFF_DELAYS[min(attempt, len(_BACKOFF_DELAYS) - 1)] + random.uniform(0, 2)
+                    print(f"  ⚠️ API 限流 (429)，{delay:.1f}s 后重试 ({attempt+1}/{max_retries})")
+                    time.sleep(delay)
+                    body_snippet = response.text[:150].replace("\n", " ").strip()
+                    last_error = f"Rate limited (429)：{body_snippet}"
+                    continue
+                elif 500 <= response.status_code < 600:
+                    # Server error — retry with delay
+                    delay = 1 + random.uniform(0, 0.5)
+                    print(f"  ⚠️ API 服务端错误 ({response.status_code})，{delay:.1f}s 后重试 ({attempt+1}/{max_retries})")
+                    time.sleep(delay)
+                    body_snippet = response.text[:150].replace("\n", " ").strip()
+                    last_error = f"Server error ({response.status_code})：{body_snippet}"
+                    continue
+                else:
+                    detail_raw = response.text[:300].replace("\n", " ").strip()
+                    detail_lower = detail_raw.lower()
+                    if use_tool_output and 400 <= response.status_code < 500:
+                        use_tool_output = False
+                        url, headers, body, protocol = _make_request(
+                            False, json_mode=use_json_mode
+                        )
+                        save_capability(api_config, {
+                            "status": "limited",
+                            "protocol": protocol,
+                            "output_mode": "json_text",
+                            "json_mode": use_json_mode,
+                            "message": "模型不支持工具调用，已自动降级",
+                        })
+                        last_error = f"Tool output unsupported ({response.status_code})"
+                        continue
+                    # 中转不认 response_format：仅 400，或 4xx 且错误文案点名该参数
+                    # （避免 401/403 被误当成参数问题无限降级）
+                    if (
+                        use_json_mode
+                        and 400 <= response.status_code < 500
+                        and (
+                            response.status_code == 400
+                            or any(
+                                token in detail_lower
+                                for token in (
+                                    "response_format",
+                                    "json_object",
+                                    "json mode",
+                                    "unknown parameter",
+                                    "unsupported",
+                                    "not supported",
+                                )
+                            )
+                        )
+                    ):
+                        use_json_mode = False
+                        url, headers, body, protocol = _make_request(
+                            use_tool_output, json_mode=False
+                        )
+                        save_capability(api_config, {
+                            "status": "limited",
+                            "protocol": protocol,
+                            "output_mode": "tool" if use_tool_output else "json_text",
+                            "json_mode": False,
+                            "message": "端点不支持 response_format，已关闭 json_mode",
+                        })
+                        last_error = f"json_mode unsupported ({response.status_code})"
+                        print("  [INFO] 端点不支持 JSON 模式，已自动降级")
+                        continue
+                    try:
+                        error_payload = response.json()
+                    except ValueError:
+                        error_payload = response.text
+                    friendly = friendly_http_error(response.status_code, error_payload)
+                    detail = detail_raw[:200]
+                    print(f"  ❌ API 请求失败 [{endpoint_tag}] ({response.status_code}): {detail}")
+                    reason = f"{friendly}｜{endpoint_tag}"
+                    if detail:
+                        reason += f"｜响应内容: {detail}"
+                    return LLMEvalResult(success=False, reason=reason)
+
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                label = f"（{request_label}）" if request_label else ""
+                last_error = f"{type(e).__name__}: {e}".replace("\n", " ")
+                if attempt + 1 >= max_retries:
+                    print(
+                        f"  ⚠️ 网络异常{label}：{type(e).__name__}，"
+                        f"已达最大重试次数 ({attempt+1}/{max_retries})"
+                    )
+                    break
+                delay = (
+                    _NETWORK_BACKOFF_DELAYS[min(attempt, len(_NETWORK_BACKOFF_DELAYS) - 1)]
+                    + random.uniform(0, 1)
+                )
+                print(
+                    f"  ⚠️ 网络异常{label}：{type(e).__name__}，"
+                    f"{delay:.1f}s 后重试 ({attempt+1}/{max_retries})"
+                )
+                time.sleep(delay)
+                continue
+            except Exception as e:
+                reason = f"{type(e).__name__}: {e}".replace("\n", " ")[:300]
+                print(f"  ❌ LLM 调用异常 [{endpoint_tag}]：{reason}")
+                return LLMEvalResult(success=False, reason=reason)
+
+    finally:
+        session.close()
+
+    return LLMEvalResult(
+        success=False,
+        reason=f"[{endpoint_tag}] 重试 {max_retries} 次后仍失败：{last_error}",
+    )
+
+
+def probe_model_compatibility(api_config: dict, api_key: str, *, force: bool = False) -> dict:
+    """Verify that a model can produce a parseable candidate evaluation."""
+    cached = None if force else load_capability(api_config)
+    if cached and cached.get("status") != "incompatible":
+        return cached
+    probe_config = dict(api_config)
+    probe_config["_probe_output_mode"] = True
+    probe_config["_ignore_capability_cache"] = force
+    messages = _build_prompt(
+        "Java 工程师，要求本科及以上、4年以上经验",
+        "测试候选人：本科，5年 Java 开发经验",
+        "硬条件：统招本科，经验：≥4年",
+        api_config=api_config,
+    )
+    started = time.time()
+    result = _call_llm_api(messages, probe_config, api_key)
+    capability = load_capability(api_config) or {}
+    if result.success:
+        capability.update({
+            "status": capability.get("status", "compatible"),
+            "protocol": detect_protocol(api_config),
+            "output_mode": capability.get("output_mode", "json_text"),
+            "message": capability.get("message", "评估格式验证通过"),
+            "response_time": time.time() - started,
+        })
+        save_capability(api_config, capability)
+        return capability
+    capability = {
+        "status": "incompatible",
+        "protocol": detect_protocol(api_config),
+        "output_mode": "none",
+        "message": result.reason or "无法生成程序可解析的评估结果",
+        "response_time": time.time() - started,
+    }
+    return capability
+
+
+def test_model_connectivity(api_config: dict, api_key: str) -> dict[str, Any]:
+    """Send a tiny chat message to verify endpoint + key work.
+
+    Returns dict with ok/message/reply/elapsed for CLI display.
+    """
+    if not api_key:
+        return {"ok": False, "message": "缺少 API Key", "reply": "", "elapsed": 0.0}
+    base_url = str(api_config.get("base_url") or "").strip()
+    model = str(api_config.get("model") or "").strip()
+    if not base_url or not model:
+        return {"ok": False, "message": "Base URL 或模型为空", "reply": "", "elapsed": 0.0}
+
+    messages = [
+        {"role": "system", "content": "你是连通性测试助手。只回复四个字：连通成功"},
+        {"role": "user", "content": "请回复：连通成功"},
+    ]
+    probe_config = dict(api_config)
+    probe_config["_ignore_capability_cache"] = True
+    started = time.time()
+    try:
+        url, headers, body, protocol = build_request(
+            probe_config,
+            api_key,
+            messages,
+            max_tokens=32,
+            temperature=0,
+            tool=None,
+            force_tool=False,
+            disable_thinking=True,
+        )
+        timeout = (
+            LLM_CONNECT_TIMEOUT,
+            int(api_config.get("llm_read_timeout") or LLM_READ_TIMEOUT_DEFAULT),
+        )
+        response = requests.post(url, json=body, headers=headers, timeout=timeout)
+        elapsed = time.time() - started
+        if response.status_code != 200:
+            return {
+                "ok": False,
+                "message": friendly_http_error(response.status_code, response.text[:300]),
+                "reply": "",
+                "elapsed": elapsed,
+                "http_status": response.status_code,
+                "protocol": protocol,
+            }
+        message, _finish = normalize_response(protocol, response.json())
+        reply = str(message.get("content") or "").strip()
+        ok = bool(reply)
+        return {
+            "ok": ok,
+            "message": "连通成功" if ok else "已连上但返回为空",
+            "reply": reply[:200],
+            "elapsed": elapsed,
+            "http_status": 200,
+            "protocol": protocol,
+            "model": model,
+        }
+    except requests.RequestException as exc:
+        return {
+            "ok": False,
+            "message": f"网络错误：{exc}",
+            "reply": "",
+            "elapsed": time.time() - started,
+        }
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return {
+            "ok": False,
+            "message": f"响应解析失败：{exc}",
+            "reply": "",
+            "elapsed": time.time() - started,
+        }
+
+
+def _recalc_recommend_level(score: int) -> str:
+    """Recalculate recommend level from adjusted score."""
+    if score >= SCORE_THRESHOLD_STRONG:
+        return "强烈推荐"
+    elif score >= SCORE_THRESHOLD_RECOMMEND:
+        return "推荐"
+    if score >= SCORE_THRESHOLD_PASS:
+        return "待定"
+    return "已淘汰"
+
+
+def _resolve_rule_score(candidate: dict) -> int:
+    """还原真实规则分（未含任何 AI 调整、已 clamp 到 100 的最终规则分）。
+
+    规则分定义：min(100, base+skill+experience+education+preferred)（见 filtering.py）。
+    这五个分项不被任何 AI 评估改动，所以从它们求和 + clamp 总能还原原始规则分。
+
+    分层解析（确保撤回/二次评估读到原始规则分而非被 AI 改写过的 match_score）：
+    1. 优先取已固化的 rule_score（一次评估或简历评估时固化）；
+    2. 从拆解五分项求和后 clamp 到 100（兼容旧数据：简历评估过但 rule_score 未固化，
+       此时 match_score = rule+resume_adj 已被污染，total 也可能被 resume clamp，都不可用）；
+    3. 无拆解时退到 match_score（从未被 AI 评估的候选人，match_score 即规则分）；
+    4. 兜底 0。
+
+    注意：不能用 total-resume_adj——resume 评估后 total 可能被 clamp 到 100，会算低；
+    也不能用各项裸求和——可能 >100。
+    """
+    rule_score = candidate.get('rule_score')
+    if rule_score is not None:
+        try:
+            return int(rule_score)
+        except (TypeError, ValueError):
+            pass
+    bd = candidate.get('score_breakdown') or {}
+    parts = [bd.get(k) for k in ('base', 'skill', 'experience', 'education', 'preferred')]
+    if any(p is not None for p in parts):
+        try:
+            return min(100, sum(int(p or 0) for p in parts))
+        except (TypeError, ValueError):
+            pass
+    match_score = candidate.get('match_score')
+    if match_score is not None:
+        try:
+            return int(match_score)
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def _evaluate_single(
+    index: int,
+    candidate: dict,
+    job_requirement: str,
+    api_config: dict,
+    api_key: str,
+    hard_conditions: str = "",
+    stop_event=None,
+    *,
+    rule: dict | None = None,
+    job_prompt: str | None = None,
+    full_summary: bool = True,
+) -> tuple:
+    """Evaluate a single candidate with LLM. Returns (index, result, candidate_ref)."""
+    messages = _build_prompt(
+        job_requirement,
+        build_llm_candidate_summary(candidate, full=full_summary),
+        hard_conditions,
+        api_config=api_config,
+        job_prompt=job_prompt,
+        rule=rule,
+    )
+    result = _call_llm_api(
+        messages,
+        api_config,
+        api_key,
+        stop_event=stop_event,
+        request_label=str(candidate.get('name') or index + 1),
+    )
+    return index, result, candidate
+
+
+def _resolve_eval_workers(api_config: dict, max_workers: int | None) -> tuple[int, bool]:
+    """Return effective concurrency and whether the endpoint is a relay service."""
+    if max_workers is not None:
+        return max(1, max_workers), False
+
+    is_relay = _is_relay_endpoint(api_config)
+    return (LLM_RELAY_MAX_WORKERS if is_relay else LLM_MAX_WORKERS), is_relay
+
+
+def evaluate_batch(
+    candidates: list,
+    job_requirement: str,
+    api_config: dict,
+    api_key: str,
+    *,
+    hard_conditions: str = "",
+    rule: dict[str, Any] | None = None,
+    max_candidates: int | None = None,
+    progress_callback=None,
+    stop_event: Optional[threading.Event] = None,
+    max_workers: int | None = None,
+) -> list:
+    """Evaluate candidates with LLM and adjust scores (concurrent).
+
+    Args:
+        candidates: list of candidate_record dicts (passed filter, score >= SCORE_THRESHOLD_PASS)
+        job_requirement: raw job requirement text
+        api_config: dict with 'base_url' and 'model'
+        api_key: API key string
+        hard_conditions: optional hard-condition summary for LLM context
+        rule: job_config rule dict for deterministic hard-condition validation
+        max_candidates: max number of candidates to evaluate (None = no limit)
+        progress_callback: callable(percentage, description)
+        stop_event: threading.Event for cancellation
+        max_workers: explicit concurrency override; None selects 5 for official APIs and 2 for relays
+
+    Returns:
+        Updated candidates list (same objects, modified in-place).
+    """
+    if not candidates:
+        return candidates
+
+    # Take top N by score (most impactful to evaluate), or all if unlimited
+    to_evaluate = candidates[:max_candidates] if max_candidates is not None else candidates
+    total = len(to_evaluate)
+    for candidate in to_evaluate:
+        candidate['llm_evaluated'] = False
+        candidate['llm_error'] = ""
+
+    base_url = str(api_config.get("base_url") or "")
+    if base_url.startswith(("http://", "https://")):
+        capability = probe_model_compatibility(api_config, api_key)
+        status_label = {
+            "compatible": "完整兼容",
+            "limited": "兼容模式",
+            "incompatible": "不兼容",
+        }.get(capability.get("status"), "未知")
+        print(
+            f"模型能力：{status_label}，协议 {capability.get('protocol', 'unknown')}，"
+            f"输出 {capability.get('output_mode', 'unknown')}"
+        )
+        if capability.get("status") == "incompatible":
+            print(f"  [WARN] 模型能力验证失败：{capability.get('message', '未知原因')}")
+
+    effective_workers, is_relay = _resolve_eval_workers(api_config, max_workers)
+    relay_hint = "（检测到中转服务）" if is_relay else ""
+    print(
+        f"开始 AI 评估：{total} 人（共 {len(candidates)} 人通过筛选），"
+        f"并发数：{effective_workers}{relay_hint}"
+    )
+
+    completed_count = 0
+    count_lock = threading.Lock()
+
+    with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+        # Submit all tasks
+        future_to_index = {}
+        for i, candidate in enumerate(to_evaluate):
+            if stop_event and stop_event.is_set():
+                print("  [停止] 用户请求停止，跳过剩余 AI 评估")
+                break
+            future = executor.submit(
+                _evaluate_single,
+                i,
+                candidate,
+                job_requirement,
+                api_config,
+                api_key,
+                hard_conditions,
+                stop_event,
+                rule=rule,
+                job_prompt=str((rule or {}).get("ai_selection_prompt") or "") or None,
+                full_summary=True,
+            )
+            future_to_index[future] = i
+
+        # 任务全部提交后，立即更新进度描述，不等待第一个结果返回
+        if progress_callback:
+            progress_callback(0, f"AI 评估中... 0/{total}")
+
+        # Collect results as they complete
+        for future in as_completed(future_to_index):
+            if stop_event and stop_event.is_set():
+                # Cancel remaining futures
+                for f in future_to_index:
+                    f.cancel()
+                print("  [停止] 用户请求停止，取消剩余 AI 评估")
+                break
+
+            try:
+                idx, result, candidate = future.result()
+                name = candidate.get('name', '?')
+                # 取真实规则分（未含任何 AI 调整、已 clamp）：优先已固化的 rule_score
+                rule_score = _resolve_rule_score(candidate)
+
+                if result.success:
+                    # 固化规则分（幂等：已存在则写回相同值，确保后续撤回/二次评估可还原）
+                    candidate['rule_score'] = rule_score
+
+                    # 简历二次评估已存在时，一次评估的调整值不计入最终分（resume 替代语义）；
+                    # 一次评估仅记录元数据 + 硬条件复核 + 维度评分，不改写 match_score
+                    has_resume = candidate.get('resume_eval_adjustment') is not None
+                    if has_resume:
+                        new_score = candidate.get('match_score', rule_score)
+                    else:
+                        new_score = max(0, min(100, rule_score + result.adjustment))
+                    candidate['match_score'] = new_score
+                    candidate['recommend_level'] = _recalc_recommend_level(new_score)
+
+                    # 同步 score_breakdown：ai_adjustment 记一次评估值；total 为最终分
+                    # （有简历评估时 total = rule+resume_adj = match_score，拆解合计仍=总分）
+                    breakdown = candidate.get('score_breakdown')
+                    if isinstance(breakdown, dict):
+                        breakdown['ai_adjustment'] = result.adjustment
+                        breakdown['total'] = new_score
+
+                    # Clean reason: collapse newlines into single line for storage and display
+                    clean_reason = result.reason.replace('\n', ' ').replace('\r', '').strip()
+
+                    # Store LLM metadata
+                    candidate['llm_evaluated'] = True
+                    candidate['llm_error'] = ""
+                    candidate['llm_adjustment'] = result.adjustment
+                    candidate['llm_reason'] = clean_reason
+                    candidate['llm_model'] = result.model
+                    candidate['llm_hard_condition_verdict'] = result.hard_condition_verdict
+                    candidate['llm_hard_condition_findings'] = result.hard_condition_findings or []
+                    candidate['llm_dimension_scores'] = result.dimension_scores or {}
+                    validated_failures = _validated_hard_failures(
+                        candidate, result.hard_condition_findings, hard_conditions, rule
+                    )
+                    if validated_failures:
+                        candidate['qualification_status'] = 'rejected'
+                        candidate['qualification_reasons'] = [
+                            f"AI发现并经规则复核：{item.get('condition')}"
+                            for item in validated_failures
+                        ]
+                        candidate['qualification_evidence'] = validated_failures
+                        candidate['manual_review_required'] = False
+                        candidate['auto_greet_blocked_reason'] = "硬条件不符合"
+                        candidate['recommend_level'] = "已淘汰"
+
+                    sign = "+" if result.adjustment > 0 else ""
+                    log_summary = _format_ai_log_summary(candidate, clean_reason, new_score)
+                    if has_resume:
+                        print(
+                            f"  [{idx+1}/{total}] {name}：规则分 {rule_score}，最终分 {new_score}"
+                            f"（一次评估 {sign}{result.adjustment} 不计入，简历评估替代）｜{log_summary}"
+                        )
+                    else:
+                        print(
+                            f"  [{idx+1}/{total}] {name}：{rule_score} → {new_score} "
+                            f"（{sign}{result.adjustment}）｜{log_summary}"
+                        )
+                else:
+                    candidate['llm_evaluated'] = False
+                    candidate['llm_error'] = result.reason
+                    print(
+                        f"  [{idx+1}/{total}] {name}：评估失败（{result.reason}），"
+                        f"保留原始分数 {rule_score}"
+                    )
+
+                # Update progress (thread-safe)
+                with count_lock:
+                    completed_count += 1
+                    current = completed_count
+
+                # Progress callback
+                if progress_callback:
+                    pct = int(current / total * 100)
+                    progress_callback(pct, f"AI 评估中... {current}/{total}")
+
+            except Exception as e:
+                idx = future_to_index[future]
+                candidate = to_evaluate[idx]
+                candidate['llm_evaluated'] = False
+                candidate['llm_error'] = str(e).strip() or "AI 评估异常"
+                print(
+                    f"  [{idx+1}/{total}] {candidate.get('name', '?')}："
+                    f"评估异常（{candidate['llm_error']}），保留原始分数"
+                )
+                with count_lock:
+                    completed_count += 1
+                    current = completed_count
+                if progress_callback:
+                    pct = int(current / total * 100)
+                    progress_callback(pct, f"AI 评估中... {current}/{total}")
+
+    return candidates
+
+
+# ── 二次评估（基于完整简历） ──
+
+_RESUME_MAX_CHARS = 6000
+_RESUME_TOTAL_MAX_CHARS = 12000  # ~4K tokens，防止小模型 context window 溢出
+
+
+def _build_resume_prompt(
+    candidate: dict,
+    resume_text: str,
+    job_requirement: str,
+    hard_conditions: str = "",
+) -> list:
+    """Build chat messages for second-round resume evaluation."""
+    rule_score = candidate.get("rule_score", candidate.get("match_score", 0))
+    llm_adj = candidate.get("llm_adjustment", 0)
+    llm_reason = candidate.get("llm_reason", "无")
+
+    truncated_resume = _truncate_text(resume_text, _RESUME_MAX_CHARS)
+
+    # 总长超限时截断 job_requirement 和 hard_conditions，优先保留简历和评估理由
+    overhead = len(_RESUME_SYSTEM_PROMPT) + len(_RESUME_USER_TEMPLATE) + len(truncated_resume) + _RESUME_PROMPT_OVERHEAD_BUFFER
+    available = max(200, _RESUME_TOTAL_MAX_CHARS - overhead)
+    if len(job_requirement) + len(hard_conditions) > available:
+        if len(job_requirement) > available:
+            job_requirement = _truncate_text(job_requirement, available)
+            hard_conditions = ""
+        else:
+            hard_conditions = _truncate_text(hard_conditions, available - len(job_requirement))
+
+    user_content = _RESUME_USER_TEMPLATE.format(
+        job_requirement=job_requirement,
+        hard_conditions=hard_conditions,
+        rule_score=rule_score,
+        llm_adjustment=llm_adj if llm_adj else "无",
+        llm_reason=llm_reason,
+        resume_text=truncated_resume,
+    )
+    return [
+        {"role": "system", "content": _RESUME_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def evaluate_with_resume(
+    candidate: dict,
+    resume_text: str,
+    job_requirement: str,
+    api_config: dict,
+    api_key: str,
+    *,
+    hard_conditions: str = "",
+    stop_event=None,
+) -> LLMEvalResult:
+    """Perform second-round LLM evaluation using full resume text.
+
+    Updates candidate dict in-place with resume_eval_* fields and
+    recalculates match_score. Resume evaluation replaces first-round
+    adjustment (not stacked):
+        final = clamp(rule_score + resume_adjustment, 0, 100)
+
+    First-round hard condition findings (qualification_status, llm_hard_condition_findings)
+    are preserved — only the score adjustment is replaced.
+
+    Returns LLMEvalResult with the round-2 adjustment.
+    """
+    messages = _build_resume_prompt(candidate, resume_text, job_requirement, hard_conditions)
+    result = _call_llm_api(messages, api_config, api_key, stop_event=stop_event)
+
+    if result.success:
+        # Store round-2 metadata
+        candidate["resume_eval_adjustment"] = result.adjustment
+        candidate["resume_eval_reason"] = result.reason.replace("\n", " ").replace("\r", "").strip()
+        candidate["resume_eval_model"] = result.model
+        candidate["resume_eval_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # 简历二次评估的维度评分（基于完整简历，替代一次评估的维度评分显示）；非空才存
+        if result.dimension_scores:
+            candidate["resume_eval_dimension_scores"] = result.dimension_scores
+
+        # Resume evaluation replaces first-round adjustment (not stacked)
+        rule_score = candidate.get("rule_score", candidate.get("match_score", 0))
+        # 固化规则分，供撤回简历评估时还原（候选人未跑过一次评估时 rule_score 此前缺失）
+        if "rule_score" not in candidate:
+            candidate["rule_score"] = rule_score
+        new_score = max(0, min(100, rule_score + result.adjustment))
+        candidate["match_score"] = new_score
+        candidate["recommend_level"] = _recalc_recommend_level(new_score)
+
+        # Update score_breakdown: resume replaces ai_adjustment in total
+        breakdown = candidate.get("score_breakdown")
+        if isinstance(breakdown, dict):
+            breakdown["resume_adjustment"] = result.adjustment
+            breakdown["total"] = new_score
+
+    return result

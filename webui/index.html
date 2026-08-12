@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BOSS直聘 招聘工作台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div>
+        <div class="brand-name">招聘工作台</div>
+        <div class="brand-sub">BOSS直聘 · 筛选与跟进</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav">
+      <a href="#home" data-page="home" class="active">首页</a>
+      <a href="#jobs" data-page="jobs">岗位</a>
+      <a href="#run" data-page="run">运行</a>
+      <a href="#results" data-page="results">筛选结果</a>
+      <a href="#stats" data-page="stats">数据统计</a>
+      <a href="#settings" data-page="settings">系统设置</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="t-caption"><span class="env-dot" id="connection-dot"></span><span id="connection-text">正在连接本机服务</span></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <section class="page active" id="page-home">
+      <div class="hero-wave">
+        <div class="hero-wave__static">
+          <picture>
+            <source srcset="assets/wave-fallback-desktop.webp" media="(min-width: 1264px)">
+            <source srcset="assets/wave-fallback-tablet.webp" media="(min-width: 640px) and (max-width: 1263px)">
+            <source srcset="assets/wave-fallback-mobile.webp" media="(max-width: 639px)">
+            <img src="assets/wave-fallback-desktop.webp" alt="" aria-hidden="true">
+          </picture>
+        </div>
+        <canvas class="hero-wave-animation__canvas" aria-hidden="true"></canvas>
+        <div class="hero">
+          <div class="eyebrow t-micro-cap" style="margin-bottom:14px">真实数据 · 单岗位只读筛选</div>
+          <h1 class="reveal">招聘工作台</h1>
+          <div class="actions reveal">
+            <button class="btn btn-primary" onclick="location.hash='run'">开始筛选</button>
+            <button class="btn btn-secondary" onclick="location.hash='results'">查看结果</button>
+          </div>
+        </div>
+      </div>
+      <div class="stats-band">
+        <div class="stats">
+          <div class="stat reveal"><div class="v num" id="st-candidates">0</div><div class="k">候选人库总量</div></div>
+          <div class="stat reveal"><div class="v num" id="st-passed">0</div><div class="k">待定及以上（≥55）</div></div>
+          <div class="stat reveal"><div class="v num" id="st-greeted">0</div><div class="k">历史已打招呼</div></div>
+          <div class="stat reveal"><div class="v num" id="st-resume">0</div><div class="k">已收简历</div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="page-jobs">
+      <div class="page-head">
+        <div class="eyebrow t-micro-cap">job_config draft / active</div>
+        <h1 class="t-display-md" style="margin-top:6px">岗位配置</h1>
+        <p class="mute" style="margin-top:8px">编辑草稿并启用后才会影响筛选与打招呼。保存失败会显示真实错误，不会假装成功。</p>
+      </div>
+      <div class="page-body stack">
+        <div class="row between wrap">
+          <div class="row wrap">
+            <span class="t-caption mute">当前编辑岗位</span>
+            <select class="input" id="job-select" style="width:220px"></select>
+            <span class="tag soft" id="job-dirty-tag">草稿状态</span>
+            <span class="tag soft" id="job-quota-tag">额度合计 0 / 60</span>
+          </div>
+          <div class="row wrap">
+            <button class="btn btn-secondary btn-sm" id="btn-job-new">+ 新建岗位</button>
+            <button class="btn btn-ghost btn-sm" id="btn-job-reset">放弃草稿</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card tight stack" style="gap:16px">
+            <div class="grid-2" style="gap:14px">
+              <div class="field"><label>岗位名称</label><input class="input" id="j-name"></div>
+              <div class="field"><label>工作地点</label><input class="input" id="j-loc" placeholder="留空=不限"></div>
+              <div class="field"><label>最低学历</label><select class="input" id="j-edu"><option value="">不限</option><option>高中</option><option>中专</option><option>大专</option><option>本科</option><option>硕士</option><option>博士</option></select></div>
+              <div class="field"><label>最少经验（年）</label><input class="input num" id="j-exp" type="number" min="0" placeholder="留空=不限"></div>
+              <div class="field"><label>最大年龄</label><input class="input num" id="j-age" type="number" min="0" placeholder="留空=不限"></div>
+              <div class="field"><label>性别要求</label><select class="input" id="j-gender"><option value="">不限</option><option>女</option><option>男</option></select></div>
+              <div class="field"><label>薪资下限（K）</label><input class="input num" id="j-smin" type="number" min="0" placeholder="留空=不限"></div>
+              <div class="field"><label>薪资上限（K）</label><input class="input num" id="j-smax" type="number" min="0" placeholder="留空=不限"></div>
+              <div class="field"><label>当日打招呼额度</label><input class="input num" id="j-quota" type="number" min="0" max="60" value="0"></div>
+              <div class="field"><label>筛完后询问打招呼</label>
+                <select class="input" id="j-offer-greet"><option value="false">否</option><option value="true">是</option></select>
+              </div>
+            </div>
+            <div class="field"><label>必要条件（全部满足才通过）</label>
+              <div id="j-req-chips" class="row wrap" style="gap:8px"></div>
+              <div id="j-req-presets" class="row wrap" style="gap:8px;margin-top:8px">
+                <span class="t-caption mute">预设：</span>
+                <button type="button" class="chip" data-req="有教师资格证">有教师资格证</button>
+                <button type="button" class="chip" data-req="统招本科">统招本科</button>
+                <button type="button" class="chip" data-req="本科及以上学历">本科及以上学历</button>
+                <button type="button" class="chip" data-req="全日制">全日制</button>
+                <button type="button" class="chip" data-req="相关专业（汉语言/英语/数学/物理）">相关专业</button>
+                <button type="button" class="chip" data-req="工作经验≥1年">经验≥1年</button>
+                <button type="button" class="chip" data-req="专科+多证书">专科+多证书</button>
+                <button type="button" class="chip" data-req="双证齐全">双证齐全</button>
+              </div>
+              <div class="row" style="gap:8px;margin-top:8px">
+                <input class="input" id="j-req-custom" placeholder="自定义条件，如：数学或相关专业" style="flex:1">
+                <button class="btn btn-secondary btn-sm" id="btn-req-add">添加</button>
+              </div>
+            </div>
+            <div class="field"><label>技术条件（或关系，至少一项）</label>
+              <div id="j-tech-chips" class="row wrap" style="gap:8px"></div>
+              <div id="j-tech-presets" class="row wrap" style="gap:8px;margin-top:8px">
+                <span class="t-caption mute">预设：</span>
+                <button type="button" class="chip" data-tech="小学奥数">小学奥数</button>
+                <button type="button" class="chip" data-tech="英语辅导">英语辅导</button>
+                <button type="button" class="chip" data-tech="数学辅导">数学辅导</button>
+                <button type="button" class="chip" data-tech="语文辅导">语文辅导</button>
+                <button type="button" class="chip" data-tech="物理辅导">物理辅导</button>
+                <button type="button" class="chip" data-tech="托管经验">托管经验</button>
+                <button type="button" class="chip" data-tech="带班经验">带班经验</button>
+              </div>
+              <div class="row" style="gap:8px;margin-top:8px">
+                <input class="input" id="j-tech-custom" placeholder="自定义技术条件，如：初中数学" style="flex:1">
+                <button class="btn btn-secondary btn-sm" id="btn-tech-add">添加</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>技能关键词与权重</label>
+              <div id="j-keywords" class="row wrap" style="gap:8px"></div>
+              <div class="row" style="gap:8px;margin-top:8px">
+                <input class="input" id="j-kw-input" placeholder="关键词，如：教师资格证" style="flex:1">
+                <input class="input num" id="j-kw-weight" type="number" value="2" min="1" max="3" style="width:72px">
+                <button class="btn btn-secondary btn-sm" id="btn-kw-add">添加</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>优先加分项</label>
+              <div id="j-pref-chips" class="row wrap" style="gap:8px"></div>
+              <div class="row" style="gap:8px;margin-top:8px">
+                <input class="input" id="j-pref-input" placeholder="优先项，如：师范" style="flex:1">
+                <input class="input num" id="j-pref-bonus" type="number" value="2" min="1" max="10" style="width:72px">
+                <button class="btn btn-secondary btn-sm" id="btn-pref-add">添加</button>
+              </div>
+            </div>
+            <div class="field"><label>AI 二次复核标准</label>
+              <textarea class="input" id="j-ai-prompt" rows="4" placeholder="例：优先保留有教师资格证、苏州可稳定到岗、有真实带班经验的人"></textarea>
+            </div>
+            <div class="field"><label>首次招呼正文</label>
+              <textarea class="input" id="j-greeting" rows="4"></textarea>
+            </div>
+            <div class="row wrap">
+              <button class="btn btn-secondary btn-sm" id="btn-job-save-draft">保存草稿</button>
+              <button class="btn btn-primary btn-sm" id="btn-job-activate">启用配置</button>
+              <button class="btn btn-ghost btn-sm" id="btn-job-validate">仅体检</button>
+            </div>
+          </div>
+          <div class="stack" style="gap:16px">
+            <div class="card tight" style="padding:0;overflow-x:auto">
+              <table class="tbl">
+                <thead><tr><th>岗位</th><th>学历</th><th>经验</th><th>额度</th><th>状态</th></tr></thead>
+                <tbody id="jobs-body"></tbody>
+              </table>
+            </div>
+            <div class="card tight">
+              <div class="row between"><span class="t-heading-sm">配置预览</span><span class="t-caption mute" id="job-preview-name">未选择</span></div>
+              <pre class="code" id="job-json" style="margin-top:12px;max-height:280px"></pre>
+            </div>
+            <div class="card tight">
+              <div class="t-heading-sm">配置体检</div>
+              <div id="job-diag" style="margin-top:12px" class="stack" style="gap:8px"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="page-run">
+      <div class="page-head">
+        <div class="eyebrow t-micro-cap">recommend scan</div>
+        <h1 class="t-display-md" style="margin-top:6px">运行筛选</h1>
+        <p class="mute" style="margin-top:8px">从 BOSS 推荐牛人页面筛选一个已启用岗位。本页不会自动打招呼；发送需在联系流程中单独授权。</p>
+      </div>
+      <div class="page-body">
+        <div class="grid-2">
+          <div class="card tight stack" style="gap:18px">
+            <div class="field"><label>目标岗位</label><select class="input" id="run-job"><option value="">请选择岗位</option></select></div>
+            <label class="switch"><input type="checkbox" id="run-aieval"><span class="track"></span>启用 AI 二次复核</label>
+            <div class="readonly-notice">开始前请确认专用浏览器已打开推荐牛人页面。筛选本身不会发送消息。</div>
+            <div class="row wrap">
+              <button class="btn btn-secondary" id="btn-browser-start">启动专用浏览器</button>
+              <span class="tag soft" id="browser-status">检查中</span>
+            </div>
+            <div class="row wrap">
+              <button class="btn btn-primary" id="btn-run-start">开始筛选</button>
+              <button class="btn btn-danger" id="btn-run-stop" disabled>停止</button>
+            </div>
+          </div>
+          <div class="card tight">
+            <div class="row between" style="margin-bottom:12px"><span class="t-heading-sm">任务日志</span><span class="tag soft" id="run-status">空闲</span></div>
+            <div class="progress" style="margin-bottom:12px"><i id="run-progress"></i></div>
+            <div class="console" id="console"><div class="ln mute">等待任务。</div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="page-results">
+      <div class="page-head">
+        <div class="eyebrow t-micro-cap">candidates_all.json</div>
+        <h1 class="t-display-md" style="margin-top:6px">筛选结果</h1>
+        <p class="mute" style="margin-top:8px">默认只显示最近一轮扫描的新结果，不会混入历史旧人。每次只向 1 人打招呼，发送前会展示完整正文并要求确认。</p>
+      </div>
+      <div class="page-body stack">
+        <div class="row between wrap">
+          <div class="row wrap" id="result-filters">
+            <button class="btn btn-sm btn-primary" data-filter="all">全部</button>
+            <button class="btn btn-sm btn-secondary" data-filter="recommend">推荐 ≥65</button>
+            <button class="btn btn-sm btn-secondary" data-filter="strong">强烈推荐 ≥75</button>
+            <button class="btn btn-sm btn-secondary" data-filter="greeted">历史已打招呼</button>
+          </div>
+          <div class="row wrap">
+            <input class="input" id="result-search" placeholder="搜索姓名 / 岗位 / 学历" style="width:220px">
+          </div>
+        </div>
+        <div class="card tight" style="padding:0;overflow-x:auto">
+          <table class="tbl">
+            <thead><tr><th>候选人</th><th>应聘岗位</th><th>评分</th><th>推荐级别</th><th>学历</th><th>经验</th><th>期望薪资</th><th>打招呼</th><th>操作</th></tr></thead>
+            <tbody id="result-body"></tbody>
+          </table>
+        </div>
+        <div class="t-caption mute" id="result-count"></div>
+      </div>
+    </section>
+
+    <section class="page" id="page-stats">
+      <div class="page-head">
+        <div class="eyebrow t-micro-cap">overview</div>
+        <h1 class="t-display-md" style="margin-top:6px">数据统计</h1>
+      </div>
+      <div class="page-body">
+        <div class="grid-2">
+          <div class="card tight"><div class="t-heading-sm">推荐级别分布</div><div id="level-dist" style="margin-top:16px;gap:10px" class="stack"></div></div>
+          <div class="card tight"><div class="t-heading-sm">当前数据概览</div><div id="stats-summary" style="margin-top:16px" class="stack"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="page-settings">
+      <div class="page-head">
+        <div class="eyebrow t-micro-cap">api_config.local.json / security</div>
+        <h1 class="t-display-md" style="margin-top:6px">系统设置</h1>
+        <p class="mute" style="margin-top:8px">配置 AI 模型。API Key 只写入系统凭据，不会保存到 JSON 文件。</p>
+      </div>
+      <div class="page-body stack">
+        <div class="grid-2">
+          <div class="card tight stack" style="gap:14px">
+            <div class="t-heading-sm">AI 模型</div>
+            <div class="field"><label>提供商</label>
+              <select class="input" id="set-provider">
+                <option value="">未配置</option>
+                <option value="openai">openai</option>
+                <option value="qwen">qwen</option>
+                <option value="claude">claude</option>
+                <option value="azure">azure</option>
+                <option value="custom">自定义</option>
+              </select>
+            </div>
+            <div class="field"><label>Base URL</label><input class="input" id="set-url" placeholder="https://api.example.com/v1"></div>
+            <div class="grid-2" style="gap:14px">
+              <div class="field"><label>模型</label>
+                <select class="input" id="set-model-select">
+                  <option value="">先拉取模型列表</option>
+                </select>
+                <input class="input" id="set-model" placeholder="或手动输入模型名" style="margin-top:8px">
+              </div>
+              <div class="field"><label>读取超时（秒）</label><input class="input num" id="set-timeout" type="number" value="60" min="5" max="3600"></div>
+            </div>
+            <div class="field"><label>API Key</label><input class="input" id="set-key" type="password" placeholder="留空则保留已保存的 Key">
+              <span class="hint">通过系统凭据存储，不落盘明文。</span>
+            </div>
+            <div class="row wrap">
+              <button class="btn btn-secondary btn-sm" id="btn-ai-fetch-models">拉取模型列表</button>
+              <span class="t-caption mute" id="ai-model-count">尚未拉取</span>
+            </div>
+            <div class="field"><label>全局二次选择提示词（可选兜底）</label>
+              <textarea class="input" id="set-eval-prompt" rows="5" placeholder="岗位未写 AI 提示词时使用。业务标准优先写在岗位配置里。"></textarea>
+            </div>
+            <label class="switch"><input type="checkbox" id="set-auto-ai"><span class="track"></span>筛完自动二次选择</label>
+            <div class="row wrap">
+              <button class="btn btn-secondary btn-sm" id="btn-ai-probe">连接探测</button>
+              <button class="btn btn-primary btn-sm" id="btn-ai-save">保存配置</button>
+            </div>
+            <div class="t-caption mute" id="ai-status-text">尚未加载</div>
+          </div>
+          <div class="card tight stack" style="gap:12px">
+            <div class="t-heading-sm">当前状态</div>
+            <div class="t-caption mute" id="ai-summary-text">读取中…</div>
+            <div class="t-heading-sm" style="margin-top:8px">连通测试结果</div>
+            <pre class="code" id="ai-probe-result" style="max-height:220px;white-space:pre-wrap">尚未测试</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<script type="module">
+  import { initHeroWave } from './wave.js?v=5';
+  // 暴露给 app.js：首页可见时再初始化/重算尺寸，避免 display:none 时 WebGL 变成 1x1。
+  window.__ensureHeroWave = () => {
+    if (window.__heroWaveFailed) return null;
+    const container = document.querySelector('.hero-wave');
+    if (!container) return null;
+    const home = document.getElementById('page-home');
+    if (home && !home.classList.contains('active')) return window.__heroWave || null;
+    if (window.__heroWave && typeof window.__heroWave.sizeCamera === 'function') {
+      window.__heroWave.sizeCamera();
+      if (window.__heroWave.paused) window.__heroWave.paused = false;
+      return window.__heroWave;
+    }
+    window.__heroWave = initHeroWave(container);
+    if (!window.__heroWave) window.__heroWaveFailed = true;
+    return window.__heroWave || null;
+  };
+  window.addEventListener('DOMContentLoaded', () => {
+    // 若落地就是首页，立即初始化；否则等 app.js 切回 home 时再初始化。
+    const page = (location.hash || '#home').slice(1) || 'home';
+    if (page === 'home') window.__ensureHeroWave();
+  });
+  window.addEventListener('resize', () => {
+    if (window.__heroWave && typeof window.__heroWave.sizeCamera === 'function') {
+      window.__heroWave.sizeCamera();
+    }
+  });
+</script>
+<script src="app.js"></script>
+</body>
+</html>
